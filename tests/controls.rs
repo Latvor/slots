@@ -1,0 +1,410 @@
+use slots_allocator::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn p(values: &[(&str, f64)]) -> Parts {
+    values.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+}
+fn m(values: &[(&str, u64)]) -> Minimums {
+    values.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+}
+fn at(a: &Allocation, key: &str) -> u64 {
+    a.seats
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k == key)
+        .unwrap()
+        .1
+}
+fn total(a: &Allocation) -> u64 {
+    a.seats.as_ref().unwrap().iter().map(|(_, v)| v).sum()
+}
+fn allocate(engine: Allocator, parts: &[(String, f64)], credit: &[(String, f64)]) -> Allocation {
+    engine.whole_seats(Some(parts), credit, &[], &[]).unwrap()
+}
+
+// Test-only model of the identified incumbent equations. It is not an execution
+// of Python, a second production allocator, or universal cross-language parity.
+fn incumbent(
+    parts: &[(String, f64)],
+    credit: &[(String, f64)],
+    mins: &[(String, u64)],
+    order: &[String],
+) -> Allocation {
+    let budget = parts.iter().map(|(_, n)| n).sum::<f64>().round_ties_even() as u64;
+    let mut seats: Vec<u64> = vec![0; parts.len()];
+    let find = |key: &str| parts.iter().position(|(k, _)| k == key);
+    let active: BTreeMap<_, _> = mins
+        .iter()
+        .filter(|(k, v)| *v > 0 && find(k).is_some())
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        for (i, (_, n)) in parts.iter().enumerate() {
+            seats[i] = n.floor() as u64;
+        }
+    } else {
+        for key in order
+            .iter()
+            .filter(|k| active.contains_key(*k))
+            .chain(active.keys().filter(|k| !order.contains(k)))
+        {
+            seats[find(key).unwrap()] = active[key].min(budget - seats.iter().sum::<u64>());
+        }
+        let mut indices: Vec<_> = (0..parts.len()).collect();
+        indices.sort_by(|a, b| parts[*b].1.total_cmp(&parts[*a].1));
+        for i in indices {
+            let remaining = budget - seats.iter().sum::<u64>();
+            let needed = (parts[i].1.floor() as u64).saturating_sub(seats[i]);
+            seats[i] += needed.min(remaining);
+        }
+    }
+    let old = |key: &str| {
+        credit
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or(0.0, |(_, v)| *v)
+    };
+    let mut rank: Vec<_> = (0..parts.len()).collect();
+    rank.sort_by(|a, b| {
+        let score = |i: usize| parts[i].1 - seats[i] as f64 + old(&parts[i].0);
+        score(*b)
+            .total_cmp(&score(*a))
+            .then_with(|| parts[*a].0.cmp(&parts[*b].0))
+    });
+    let spare = budget - seats.iter().sum::<u64>();
+    for i in rank.into_iter().take(spare as usize) {
+        seats[i] += 1;
+    }
+    Allocation {
+        credit: parts
+            .iter()
+            .enumerate()
+            .map(|(i, (k, part))| {
+                (
+                    k.clone(),
+                    ((old(k) + part - seats[i] as f64).clamp(-2.0, 2.0) * 1000.0).round_ties_even()
+                        / 1000.0,
+                )
+            })
+            .collect(),
+        seats: Some(
+            parts
+                .iter()
+                .enumerate()
+                .map(|(i, (k, _))| (k.clone(), seats[i]))
+                .collect(),
+        ),
+    }
+}
+
+#[test]
+fn reached_infinite_incumbent_cycle_and_candidate_service() {
+    let parts = p(&[("a", 4.7), ("b", 3.7), ("c", 0.2), ("m", 0.1)]);
+    let mins = m(&[("m", 1)]);
+    let order = vec!["m".to_string()];
+    let engine = Allocator::new(10).unwrap();
+    let (mut old, mut next) = (vec![], vec![]);
+    let (mut candidate_c, mut longest_gap, mut gap) = (0, 0, 0);
+    for pass in 1..=1000 {
+        let bad = incumbent(&parts, &old, &mins, &order);
+        assert_eq!(at(&bad, "c"), 0);
+        if pass == 10 || pass == 12 {
+            assert_eq!(
+                bad.credit[..3].to_vec(),
+                p(&[("a", 2.0), ("b", 1.7), ("c", 2.0)])
+            );
+        }
+        if pass == 11 {
+            assert_eq!(
+                bad.credit[..3].to_vec(),
+                p(&[("a", 1.7), ("b", 2.0), ("c", 2.0)])
+            );
+        }
+        old = bad.credit;
+        let good = engine
+            .whole_seats(Some(&parts), &next, &mins, &order)
+            .unwrap();
+        assert_eq!(total(&good), 9);
+        assert_eq!(at(&good, "m"), 1);
+        assert!(at(&good, "a") >= 4 && at(&good, "b") >= 3);
+        if at(&good, "c") != 0 {
+            candidate_c += 1;
+            gap = 0;
+        } else {
+            gap += 1;
+            longest_gap = longest_gap.max(gap);
+        }
+        next = good.credit;
+    }
+    assert!(
+        candidate_c > 0,
+        "candidate must discriminate the reached harm"
+    );
+    println!(
+        "authored 8.7 control: incumbent c=0/1000; candidate c={candidate_c}/1000; observed longest c gap={longest_gap}"
+    );
+}
+
+#[test]
+fn retained_initial_whole_minimum_order_and_credit_inputs() {
+    let e = Allocator::new(10).unwrap();
+    let a = allocate(e, &p(&[("x", 2.4), ("y", 0.6)]), &[]);
+    assert_eq!(a.seats, Some(m(&[("x", 2), ("y", 1)])));
+    let parts = p(&[("lead", 1.51), ("83", 1.13), ("89", 0.56)]);
+    let credit = p(&[("lead", 0.4), ("83", 0.5), ("89", -1.0)]);
+    assert_eq!(
+        allocate(e, &parts, &credit).seats,
+        Some(m(&[("lead", 2), ("83", 1), ("89", 0)]))
+    );
+    let a = e
+        .whole_seats(
+            Some(&parts),
+            &credit,
+            &m(&[("lead", 1), ("89", 1)]),
+            &["lead".into(), "89".into()],
+        )
+        .unwrap();
+    assert_eq!(a.seats, Some(m(&[("lead", 1), ("83", 1), ("89", 1)])));
+    let a = e
+        .whole_seats(
+            Some(&p(&[("lead", 0.5), ("83", 0.4), ("89", 0.2)])),
+            &[],
+            &m(&[("lead", 1), ("89", 1)]),
+            &["lead".into(), "89".into()],
+        )
+        .unwrap();
+    assert_eq!(a.seats, Some(m(&[("lead", 1), ("83", 0), ("89", 0)])));
+    let a = e
+        .whole_seats(
+            Some(&p(&[("lead", 3.2), ("83", 2.4), ("89", 0.4)])),
+            &[],
+            &m(&[("lead", 1), ("89", 1)]),
+            &["lead".into(), "89".into()],
+        )
+        .unwrap();
+    assert_eq!(a.seats, Some(m(&[("lead", 3), ("83", 2), ("89", 1)])));
+    assert_eq!(
+        e.whole_seats(None, &credit, &[], &[]).unwrap(),
+        Allocation {
+            seats: None,
+            credit: vec![]
+        }
+    );
+}
+
+#[test]
+fn ordered_whole_ties_and_ties_to_even_total() {
+    let e = Allocator::new(1).unwrap();
+    let a = e
+        .whole_seats(
+            Some(&p(&[("y", 2.0), ("x", 2.0), ("m", 0.0)])),
+            &[],
+            &m(&[("m", 1)]),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(a.seats, Some(m(&[("y", 2), ("x", 1), ("m", 1)])));
+    assert_eq!(total(&allocate(e, &p(&[("x", 2.5)]), &[])), 2);
+    assert_eq!(total(&allocate(e, &p(&[("x", 3.5)]), &[])), 4);
+    let decimals: Parts = (0..25).map(|i| (format!("p{i:02}"), 0.1)).collect();
+    assert_eq!(total(&allocate(e, &decimals, &[])), 2);
+}
+
+#[test]
+fn tenure_discriminates_incumbent_one_pass_flip() {
+    let parts = p(&[("a", 1.51), ("b", 0.49)]);
+    let old1 = incumbent(&parts, &[], &[], &[]);
+    let old2 = incumbent(&parts, &old1.credit, &[], &[]);
+    assert_eq!((at(&old1, "a"), at(&old2, "a")), (2, 1));
+    let e = Allocator::new(10).unwrap();
+    let mut credit = vec![];
+    for _ in 0..10 {
+        let a = allocate(e, &parts, &credit);
+        assert_eq!(at(&a, "a"), 2);
+        credit = a.credit;
+    }
+    let a = allocate(e, &parts, &credit);
+    assert_eq!((at(&a, "a"), at(&a, "b")), (1, 1));
+}
+
+#[test]
+fn retained_short_rotation_input_requires_an_explicit_tenure_disposition() {
+    let parts = p(&[
+        ("lead", 0.73),
+        ("a", 0.37),
+        ("b", 0.37),
+        ("c", 0.37),
+        ("d", 0.37),
+    ]);
+    let run = |tenure| {
+        let e = Allocator::new(tenure).unwrap();
+        let mut a = allocate(e, &parts, &[]);
+        let mut seen = BTreeSet::new();
+        for _ in 0..10 {
+            a = allocate(e, &parts, &a.credit);
+            assert_eq!(total(&a), 2);
+            for (key, seats) in a.seats.as_ref().unwrap() {
+                if *seats > 0 {
+                    seen.insert(key.clone());
+                }
+            }
+        }
+        seen
+    };
+    assert_eq!(run(1).len(), 5);
+    assert!(
+        run(10).len() < 5,
+        "ten-pass tenure cannot retain the old short rotation assertion"
+    );
+}
+
+#[test]
+fn small_positive_part_served_and_weighted_frequency_observed() {
+    let e = Allocator::new(2).unwrap();
+    let parts = p(&[("a", 0.49), ("b", 0.49), ("tiny", 0.001)]);
+    let (mut credit, mut counts) = (vec![], [0_u32; 3]);
+    for _ in 0..5000 {
+        let a = allocate(e, &parts, &credit);
+        assert_eq!(total(&a), 1);
+        for (i, (_, n)) in a.seats.as_ref().unwrap().iter().enumerate() {
+            counts[i] += *n as u32;
+        }
+        credit = a.credit;
+    }
+    assert!(counts[2] > 0 && counts[0] > counts[2] && counts[1] > counts[2]);
+    println!("small-positive authored control, 5000 passes, tenure2: {counts:?}");
+}
+
+#[test]
+fn preview_repetition_numeric_roundtrip_and_rollback() {
+    let e = Allocator::new(3).unwrap();
+    let parts = p(&[("a", 0.7), ("b", 0.3)]);
+    let committed = allocate(e, &parts, &[]).credit;
+    let preserved = committed.clone();
+    let a = allocate(e, &parts, &committed);
+    let b = allocate(e, &parts, &committed);
+    assert_eq!(a, b);
+    assert_eq!(committed, preserved);
+    let numbers: Credits = committed
+        .iter()
+        .map(|(k, v)| (k.clone(), v.to_string().parse::<f64>().unwrap()))
+        .collect();
+    assert_eq!(allocate(e, &parts, &numbers), a);
+    let rolled = incumbent(&parts, &committed, &[], &[]);
+    assert_ne!(
+        rolled.seats, a.seats,
+        "an unchanged incumbent preview is not the candidate preview"
+    );
+    assert_eq!(total(&rolled), 1);
+    assert!(rolled.credit.iter().all(|(_, v)| (-2.0..=2.0).contains(v)));
+    let restarted = allocate(e, &parts, &rolled.credit);
+    assert_eq!(
+        restarted.seats,
+        incumbent(&parts, &rolled.credit, &[], &[]).seats
+    );
+}
+
+#[test]
+fn capacity_and_mandatory_minimum_override_tenure_without_overallocation() {
+    let e = Allocator::new(10).unwrap();
+    let first = allocate(e, &p(&[("a", 1.51), ("b", 0.49)]), &[]);
+    let reduced = allocate(e, &p(&[("a", 0.51), ("b", 0.49)]), &first.credit);
+    assert_eq!(total(&reduced), 1);
+    let zero = allocate(e, &p(&[("a", 0.1), ("b", 0.1)]), &reduced.credit);
+    assert_eq!(total(&zero), 0);
+    let mandatory = e
+        .whole_seats(
+            Some(&p(&[("a", 1.51), ("b", 0.49)])),
+            &first.credit,
+            &m(&[("b", 2)]),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(mandatory.seats, Some(m(&[("a", 0), ("b", 2)])));
+    let two = allocate(e, &p(&[("a", 0.8), ("b", 0.8), ("c", 0.4)]), &[]);
+    let one = allocate(e, &p(&[("a", 0.4), ("b", 0.4), ("c", 0.2)]), &two.credit);
+    assert_eq!(one.seats, Some(m(&[("a", 1), ("b", 0), ("c", 0)])));
+}
+
+#[test]
+fn malformed_or_exhausted_state_refuses_without_clamp_or_mutation() {
+    let e = Allocator::new(10).unwrap();
+    assert!(matches!(Allocator::new(0), Err(Error::ZeroTenure)));
+    let parts = p(&[("a", 0.9), ("b", 0.1)]);
+    for value in [
+        f64::NAN,
+        f64::INFINITY,
+        3.0,
+        -1024.0,
+        1024.5,
+        9_007_199_254_740_992.0,
+    ] {
+        assert_eq!(
+            e.whole_seats(Some(&parts), &p(&[("a", value)]), &[], &[]),
+            Err(Error::InvalidCredit)
+        );
+    }
+    assert_eq!(
+        e.whole_seats(Some(&p(&[("a", -0.1)])), &[], &[], &[]),
+        Err(Error::InvalidPart)
+    );
+    assert_eq!(
+        e.whole_seats(Some(&p(&[("a", 0.1), ("a", 0.2)])), &[], &[], &[]),
+        Err(Error::DuplicateKey)
+    );
+    let credit = p(&[("a", -1025.0), ("b", 9_007_199_254_740_991.0)]);
+    let original = credit.clone();
+    assert_eq!(
+        e.whole_seats(Some(&parts), &credit, &[], &[]),
+        Err(Error::UnrepresentableAge)
+    );
+    assert_eq!(credit, original);
+}
+
+#[test]
+fn stopped_unknown_absent_and_parent_chains_are_distinct() {
+    let instances: Vec<String> = [
+        "child",
+        "unknown",
+        "absent",
+        "running",
+        "listed",
+        "cycle",
+        "grandchild",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let parents: BTreeMap<String, Option<String>> = [
+        ("child", "parent"),
+        ("unknown", "parent"),
+        ("absent", "parent"),
+        ("running", "parent"),
+        ("listed", "parent"),
+        ("cycle", "other"),
+        ("other", "cycle"),
+        ("grandchild", "running"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), Some(v.to_string())))
+    .collect();
+    let listed: BTreeSet<String> = ["parent", "listed"].iter().map(|s| s.to_string()).collect();
+    let observations = BTreeMap::from([
+        ("child".into(), StopObservation::ConfirmedStopped),
+        ("unknown".into(), StopObservation::Unknown),
+        ("absent".into(), StopObservation::Absent),
+        ("running".into(), StopObservation::ConfirmedNotStopped),
+        ("parent".into(), StopObservation::ConfirmedStopped),
+    ]);
+    let out = seat_holders(&instances, &parents, &listed, &observations);
+    assert!(
+        !out.contains_key("child") && !out.contains_key("listed") && !out.contains_key("cycle")
+    );
+    for key in ["unknown", "absent", "running", "grandchild"] {
+        assert_eq!(out.get(key).map(String::as_str), Some("parent"));
+    }
+    assert_ne!(StopObservation::Unknown, StopObservation::Absent);
+    let empty = seat_holders(&["child".into()], &parents, &listed, &BTreeMap::new());
+    assert_eq!(empty.get("child").map(String::as_str), Some("parent"));
+}

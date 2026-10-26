@@ -1,0 +1,6 @@
+# Dependency-free package lock; no registry or Git package is selected.
+version = 4
+
+[[package]]
+name = "slots-allocator"
+version = "0.1.0"
