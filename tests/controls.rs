@@ -306,6 +306,47 @@ fn preview_repetition_numeric_roundtrip_and_rollback() {
 }
 
 #[test]
+fn funded_minimum_survives_repeated_priority_key() {
+    let parts = p(&[("a", 0.0), ("b", 2.0)]);
+    let mins = m(&[("a", 2)]);
+    for tenure in [1, 10, u32::MAX] {
+        let allocation = Allocator::new(tenure)
+            .unwrap()
+            .whole_seats(Some(&parts), &[], &mins, &["a".into(), "a".into()])
+            .unwrap();
+        println!("repeated priority, tenure={tenure}: {allocation:?}");
+        assert_eq!(allocation.seats, Some(m(&[("a", 2), ("b", 0)])));
+        assert_eq!(total(&allocation), 2);
+    }
+}
+
+#[test]
+fn repeated_priority_preserves_first_order_and_unlisted_minimums() {
+    let e = Allocator::new(10).unwrap();
+    let constrained = e
+        .whole_seats(
+            Some(&p(&[("a", 0.0), ("b", 0.0), ("c", 4.0)])),
+            &[],
+            &m(&[("a", 3), ("b", 3)]),
+            &["b".into(), "b".into(), "a".into(), "b".into()],
+        )
+        .unwrap();
+    assert_eq!(constrained.seats, Some(m(&[("a", 1), ("b", 3), ("c", 0)])));
+    assert_eq!(total(&constrained), 4);
+
+    let unlisted = e
+        .whole_seats(
+            Some(&p(&[("a", 0.0), ("b", 0.0), ("c", 5.0)])),
+            &[],
+            &m(&[("a", 2), ("b", 2), ("inactive", 1)]),
+            &["b".into(), "unknown".into(), "b".into()],
+        )
+        .unwrap();
+    assert_eq!(unlisted.seats, Some(m(&[("a", 2), ("b", 2), ("c", 1)])));
+    assert_eq!(total(&unlisted), 5);
+}
+
+#[test]
 fn capacity_and_mandatory_minimum_override_tenure_without_overallocation() {
     let e = Allocator::new(10).unwrap();
     let first = allocate(e, &p(&[("a", 1.51), ("b", 0.49)]), &[]);

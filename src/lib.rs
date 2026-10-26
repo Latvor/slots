@@ -122,10 +122,11 @@ fn baseline(
         return parts.iter().map(|(_, part)| part.floor() as u64).collect();
     }
     // Keep explicit order, then lexical unlisted minimums, then stable whole-part order.
+    let mut seen = BTreeSet::new();
     let sequence = order
         .iter()
         .map(String::as_str)
-        .filter(|key| active.contains_key(key))
+        .filter(|key| active.contains_key(key) && seen.insert(*key))
         .chain(
             active
                 .keys()
@@ -166,6 +167,7 @@ impl Allocator {
 
     /// Pure evaluation. Discarding returned credit is a noncommitting preview.
     /// Commit the returned credit only with the caller's actual successful state write.
+    /// Repeated minimum-priority keys take effect only at their first occurrence.
     pub fn whole_seats(
         &self,
         parts: Option<&[(String, f64)]>,
