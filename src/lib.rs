@@ -71,24 +71,25 @@ fn encode(count: u64, held: bool) -> Result<f64, Error> {
     })
 }
 
-fn unique<T>(entries: &[(String, T)]) -> Result<(), Error> {
-    let mut keys = BTreeSet::new();
-    if entries.iter().all(|(key, _)| keys.insert(key)) {
-        Ok(())
-    } else {
-        Err(Error::DuplicateKey)
+fn unique_map<T: Copy>(entries: &[(String, T)]) -> Result<BTreeMap<&str, T>, Error> {
+    let mut map = BTreeMap::new();
+    for (key, value) in entries {
+        if map.insert(key.as_str(), *value).is_some() {
+            return Err(Error::DuplicateKey);
+        }
     }
+    Ok(map)
 }
 
-fn lookup<T: Copy>(entries: &[(String, T)], key: &str) -> Option<T> {
-    entries.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
+fn norm_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
 }
 
 // Compensate additions before ties-to-even rounding, including decimal-part ties.
-fn rounded_total(parts: &[(String, f64)]) -> Result<u64, Error> {
+fn rounded_total(parts: &[f64]) -> Result<u64, Error> {
     let (mut high, mut low) = (0.0_f64, 0.0_f64);
-    for (_, part) in parts {
-        if !part.is_finite() || *part < 0.0 {
+    for &part in parts {
+        if !part.is_finite() || part < 0.0 {
             return Err(Error::InvalidPart);
         }
         let next = high + part;
@@ -107,45 +108,49 @@ fn rounded_total(parts: &[(String, f64)]) -> Result<u64, Error> {
 }
 
 fn baseline(
-    parts: &[(String, f64)],
+    part_vals: &[f64],
+    part_index: &BTreeMap<&str, usize>,
     mins: &[(String, u64)],
     order: &[String],
     total: u64,
 ) -> Vec<u64> {
-    let mut seats = vec![0; parts.len()];
+    let mut seats = vec![0; part_vals.len()];
     let active: BTreeMap<&str, u64> = mins
         .iter()
-        .filter(|(key, n)| *n != 0 && parts.iter().any(|(k, _)| k == key))
+        .filter(|(key, n)| *n != 0 && part_index.contains_key(key.as_str()))
         .map(|(key, n)| (key.as_str(), *n))
         .collect();
     if active.is_empty() {
-        return parts.iter().map(|(_, part)| part.floor() as u64).collect();
+        return part_vals.iter().map(|part| part.floor() as u64).collect();
     }
     // Keep explicit order, then lexical unlisted minimums, then stable whole-part order.
     let mut seen = BTreeSet::new();
-    let sequence = order
-        .iter()
-        .map(String::as_str)
-        .filter(|key| active.contains_key(key) && seen.insert(*key))
-        .chain(
-            active
-                .keys()
-                .copied()
-                .filter(|key| !order.iter().any(|k| k.as_str() == *key)),
-        );
-    for key in sequence {
-        let i = parts
-            .iter()
-            .position(|(k, _)| k == key)
-            .expect("active key");
-        seats[i] = active[key].min(total - seats.iter().sum::<u64>());
+    let mut sequence: Vec<&str> = Vec::with_capacity(active.len());
+    for key in order.iter().map(String::as_str) {
+        if active.contains_key(key) && seen.insert(key) {
+            sequence.push(key);
+        }
     }
-    let mut whole: Vec<_> = (0..parts.len()).collect();
-    whole.sort_by(|a, b| parts[*b].1.total_cmp(&parts[*a].1));
+    for &key in active.keys() {
+        if !seen.contains(key) {
+            sequence.push(key);
+        }
+    }
+    let mut allocated: u64 = 0;
+    for key in sequence {
+        let i = part_index[key];
+        let granted = active[key].min(total - allocated);
+        seats[i] = granted;
+        allocated += granted;
+    }
+    let mut whole: Vec<_> = (0..part_vals.len()).collect();
+    whole.sort_by(|a, b| part_vals[*b].total_cmp(&part_vals[*a]));
     for i in whole {
-        let needed = (parts[i].1.floor() as u64).saturating_sub(seats[i]);
-        let remaining = total - seats.iter().sum::<u64>();
-        seats[i] += needed.min(remaining);
+        let needed = (part_vals[i].floor() as u64).saturating_sub(seats[i]);
+        let remaining = total - allocated;
+        let add = needed.min(remaining);
+        seats[i] += add;
+        allocated += add;
     }
     seats
 }
@@ -181,27 +186,38 @@ impl Allocator {
                 credit: vec![],
             });
         };
-        unique(parts)?;
-        unique(credit)?;
-        unique(mins)?;
-        let total = rounded_total(parts)?;
+        let mut part_index = BTreeMap::new();
+        let mut part_vals = Vec::with_capacity(parts.len());
+        for (i, (key, part)) in parts.iter().enumerate() {
+            if part_index.insert(key.as_str(), i).is_some() {
+                return Err(Error::DuplicateKey);
+            }
+            part_vals.push(norm_zero(*part));
+        }
+        let credit_map = unique_map(credit)?;
+        let _ = unique_map(mins)?;
+        let total = rounded_total(&part_vals)?;
         let mut states = Vec::with_capacity(parts.len());
+        let mut credit_vals = Vec::with_capacity(parts.len());
         for (key, _) in parts {
-            states.push(state(lookup(credit, key).unwrap_or(0.0))?);
+            let c = norm_zero(credit_map.get(key.as_str()).copied().unwrap_or(0.0));
+            states.push(state(c)?);
+            credit_vals.push(c);
         }
         let legacy = states.iter().all(|s| *s == State::Legacy);
-        let base = baseline(parts, mins, order, total);
+        let base = baseline(&part_vals, &part_index, mins, order, total);
         let used = base
             .iter()
             .try_fold(0_u64, |n, v| n.checked_add(*v))
             .ok_or(Error::InconsistentSpare)?;
         let spare = total.checked_sub(used).ok_or(Error::InconsistentSpare)?;
-        let mut selected = BTreeSet::new();
-        let mut protected = BTreeSet::new();
-        let eligible: Vec<_> = parts
+        let mut selected = vec![false; parts.len()];
+        let mut selected_count: u64 = 0;
+        let mut protected = vec![false; parts.len()];
+        let eligible: Vec<_> = part_vals
             .iter()
             .enumerate()
-            .map(|(i, (_, p))| *p > base[i] as f64)
+            .map(|(i, p)| *p > base[i] as f64)
             .collect();
         if !legacy {
             let mut held: Vec<_> = states
@@ -218,40 +234,46 @@ impl Allocator {
                 .into_iter()
                 .take(spare.min(parts.len() as u64) as usize)
             {
-                selected.insert(i);
-                protected.insert(i);
+                selected[i] = true;
+                selected_count += 1;
+                protected[i] = true;
             }
         }
         let mut rank: Vec<_> = (0..parts.len())
-            .filter(|i| !selected.contains(i) && (legacy || eligible[*i]))
+            .filter(|&i| !selected[i] && (legacy || eligible[i]))
             .collect();
-        let score = |i: usize| {
-            if legacy {
-                parts[i].1 - base[i] as f64 + lookup(credit, &parts[i].0).unwrap_or(0.0)
-            } else {
-                let age = match states[i] {
-                    State::Waiting(n) => n,
-                    _ => 0,
+        let scores: Vec<f64> = (0..parts.len())
+            .map(|i| {
+                let raw = if legacy {
+                    part_vals[i] - base[i] as f64 + credit_vals[i]
+                } else {
+                    let age = match states[i] {
+                        State::Waiting(n) => n,
+                        _ => 0,
+                    };
+                    (age as f64 + 1.0) * part_vals[i]
                 };
-                (age as f64 + 1.0) * parts[i].1
-            }
-        };
+                norm_zero(raw)
+            })
+            .collect();
         rank.sort_by(|a, b| {
-            score(*b)
-                .total_cmp(&score(*a))
+            scores[*b]
+                .total_cmp(&scores[*a])
                 .then_with(|| parts[*a].0.cmp(&parts[*b].0))
         });
-        let left = spare - selected.len() as u64;
+        let left = spare - selected_count;
         if left > rank.len() as u64 {
             return Err(Error::InconsistentSpare);
         }
-        selected.extend(rank.into_iter().take(left as usize));
+        for i in rank.into_iter().take(left as usize) {
+            selected[i] = true;
+        }
         let mut seats = Vec::with_capacity(parts.len());
         let mut new_credit = Vec::with_capacity(parts.len());
         for (i, (key, _)) in parts.iter().enumerate() {
-            seats.push((key.clone(), base[i] + u64::from(selected.contains(&i))));
-            let next = if selected.contains(&i) {
-                let n = if protected.contains(&i) {
+            seats.push((key.clone(), base[i] + u64::from(selected[i])));
+            let next = if selected[i] {
+                let n = if protected[i] {
                     match states[i] {
                         State::Held(n) => n + 1,
                         _ => unreachable!(),

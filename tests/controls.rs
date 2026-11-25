@@ -449,3 +449,66 @@ fn stopped_unknown_absent_and_parent_chains_are_distinct() {
     let empty = seat_holders(&["child".into()], &parents, &listed, &BTreeMap::new());
     assert_eq!(empty.get("child").map(String::as_str), Some("parent"));
 }
+
+#[test]
+fn negative_zero_parts_and_credits_preserve_lexical_tie_breaking() {
+    let e = Allocator::new(3).unwrap();
+    // With a zero-part tie broken lexically under legacy mode (spare seat goes to "a", not "b").
+    let pos = e
+        .whole_seats(
+            Some(&p(&[("a", 0.0), ("b", 0.0), ("c", 1.0)])),
+            &p(&[("a", 0.0), ("b", 0.0), ("c", -1.0)]),
+            &[],
+            &[],
+        )
+        .unwrap();
+    let neg = e
+        .whole_seats(
+            Some(&p(&[("a", -0.0), ("b", 0.0), ("c", 1.0)])),
+            &p(&[("a", -0.0), ("b", 0.0), ("c", -1.0)]),
+            &[],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(neg, pos);
+
+    // Direct zero-weight comparison with minimum forcing a spare seat onto the lexical winner.
+    let pos_min = e
+        .whole_seats(
+            Some(&p(&[("a", 0.0), ("b", 0.0), ("c", 2.0)])),
+            &[],
+            &m(&[("c", 1)]),
+            &[],
+        )
+        .unwrap();
+    let neg_min = e
+        .whole_seats(
+            Some(&p(&[("a", -0.0), ("b", 0.0), ("c", 2.0)])),
+            &[],
+            &m(&[("c", 1)]),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(neg_min, pos_min);
+    assert_eq!(
+        e.whole_seats(Some(&p(&[("a", -0.0), ("b", 0.0)])), &[], &[], &[])
+            .unwrap(),
+        e.whole_seats(Some(&p(&[("a", 0.0), ("b", 0.0)])), &[], &[], &[])
+            .unwrap()
+    );
+}
+
+#[test]
+fn large_bucket_count_allocates_in_n_log_n() {
+    let e = Allocator::new(5).unwrap();
+    let n = 10_000usize;
+    let parts: Parts = (0..n).map(|i| (format!("k{i:05}"), 0.25)).collect();
+    let mins: Minimums = (0..1_000).map(|i| (format!("k{:05}", i * 10), 1)).collect();
+    let order: Vec<String> = (0..500).map(|i| format!("k{:05}", i * 20)).collect();
+    let first = e.whole_seats(Some(&parts), &[], &mins, &order).unwrap();
+    assert_eq!(total(&first), (n as u64) / 4);
+    let second = e
+        .whole_seats(Some(&parts), &first.credit, &mins, &order)
+        .unwrap();
+    assert_eq!(total(&second), (n as u64) / 4);
+}
