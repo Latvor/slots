@@ -1,4 +1,10 @@
-# Candidate numeric representation and limits
+# Candidate numeric representation and limits (Archived)
+
+> **Status: Archived / unadopted pure policy candidate.** Superseded in production by
+> `machine-tools/rust-slots-delivery`. The overloaded magic-offset `f64` sentinel wire
+> encoding (`±(1024+n)`) documented below belongs solely to this archived candidate and
+> is not used by production callers or state files; mixing these tagged numeric credits
+> with `machine-tools/rust-slots-delivery` is unsupported.
 
 The existing state object keeps only target and a per-instance numeric credit
 object. This candidate adds no field, special key, cache or state file. Keys,

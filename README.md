@@ -1,9 +1,16 @@
-# Slots allocator candidate
+# Slots allocator candidate (Archived)
+
+> **Status: Archived / unadopted pure policy candidate.** Superseded in production by
+> `machine-tools/rust-slots-delivery`, which owns live slot allocation, preview,
+> compatibility computation, and final publication. This crate is retained only as
+> a standalone reference implementation and control suite; do not adopt or mix it
+> with production state without an explicit migration covering preview, committed
+> allocation, and publication.
 
 This focused, dependency-free Rust library evaluates whole-seat allocation and
 consumes supplied parent links and stopped observations. It performs no I/O,
 launches no work and selects no operating policy or caller. The source is an
-unaccepted candidate, not an installed replacement.
+archived, unadopted candidate, not an installed production replacement.
 
 `Allocator::new(tenure)` requires an explicit positive policy choice. Its
 `whole_seats(parts, credit, minimums, order)` method returns seats and numeric
