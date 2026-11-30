@@ -3,10 +3,18 @@ name = "slots-allocator"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Pure candidate spare-seat allocation and parent-link consumption"
+description = "Pure candidate spare-slot allocation and parent-link consumption"
 
 [lib]
 path = "src/lib.rs"
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.release]
+debug = "line-tables-only"
+incremental = false

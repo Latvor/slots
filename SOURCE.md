@@ -3,7 +3,7 @@
 The identified incumbent is machine-tools commit
 `fa8f4160b8a7fd1560189536e231a9103a5fcb63`, `slots.py` SHA256
 `f8ded8be54e1a9d92ff5ee63940051703c0804fbb2cf85eaf6a76c3912a270af`.
-Its whole-seat function is at494–517, allocation/preview calls at732/652,
+Its whole-slot function is at494–517, allocation/preview calls at732/652,
 state projection at1063 and parent-link function at922–945. Existing native
 `rust-slots-delivery` retains compatibility compute and the sole final publisher.
 

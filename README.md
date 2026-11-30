@@ -7,19 +7,19 @@
 > with production state without an explicit migration covering preview, committed
 > allocation, and publication.
 
-This focused, dependency-free Rust library evaluates whole-seat allocation and
+This focused, dependency-free Rust library evaluates whole-slot allocation and
 consumes supplied parent links and stopped observations. It performs no I/O,
 launches no work and selects no operating policy or caller. The source is an
 archived, unadopted candidate, not an installed production replacement.
 
 `Allocator::new(tenure)` requires an explicit positive policy choice. Its
-`whole_seats(parts, credit, minimums, order)` method returns seats and numeric
+`whole_slots(parts, credit, minimums, order)` method returns slots and numeric
 credit. Ordered entry vectors represent the existing caller's objects; a binding
 must preserve their order and object shape. Discard the returned credit for a
 preview; persist it only with the legitimate committed pass. See
 [REPRESENTATION.md](REPRESENTATION.md) before considering a binding or migration.
 
-`seat_holders` consumes already-resolved instance and parent identities. It drops
+`slot_holders` consumes already-resolved instance and parent identities. It drops
 only children with supplied `ConfirmedStopped` evidence. Its observation enum is
 a consumer boundary, not a canonical runtime reader or authentication mechanism.
 The canonical runtime adapter and actual caller adoption remain unavailable.

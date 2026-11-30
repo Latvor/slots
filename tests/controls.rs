@@ -8,7 +8,7 @@ fn m(values: &[(&str, u64)]) -> Minimums {
     values.iter().map(|(k, v)| (k.to_string(), *v)).collect()
 }
 fn at(a: &Allocation, key: &str) -> u64 {
-    a.seats
+    a.slots
         .as_ref()
         .unwrap()
         .iter()
@@ -17,10 +17,10 @@ fn at(a: &Allocation, key: &str) -> u64 {
         .1
 }
 fn total(a: &Allocation) -> u64 {
-    a.seats.as_ref().unwrap().iter().map(|(_, v)| v).sum()
+    a.slots.as_ref().unwrap().iter().map(|(_, v)| v).sum()
 }
 fn allocate(engine: Allocator, parts: &[(String, f64)], credit: &[(String, f64)]) -> Allocation {
-    engine.whole_seats(Some(parts), credit, &[], &[]).unwrap()
+    engine.whole_slots(Some(parts), credit, &[], &[]).unwrap()
 }
 
 // Test-only model of the identified incumbent equations. It is not an execution
@@ -32,7 +32,7 @@ fn incumbent(
     order: &[String],
 ) -> Allocation {
     let budget = parts.iter().map(|(_, n)| n).sum::<f64>().round_ties_even() as u64;
-    let mut seats: Vec<u64> = vec![0; parts.len()];
+    let mut slots: Vec<u64> = vec![0; parts.len()];
     let find = |key: &str| parts.iter().position(|(k, _)| k == key);
     let active: BTreeMap<_, _> = mins
         .iter()
@@ -41,7 +41,7 @@ fn incumbent(
         .collect();
     if active.is_empty() {
         for (i, (_, n)) in parts.iter().enumerate() {
-            seats[i] = n.floor() as u64;
+            slots[i] = n.floor() as u64;
         }
     } else {
         for key in order
@@ -49,14 +49,14 @@ fn incumbent(
             .filter(|k| active.contains_key(*k))
             .chain(active.keys().filter(|k| !order.contains(k)))
         {
-            seats[find(key).unwrap()] = active[key].min(budget - seats.iter().sum::<u64>());
+            slots[find(key).unwrap()] = active[key].min(budget - slots.iter().sum::<u64>());
         }
         let mut indices: Vec<_> = (0..parts.len()).collect();
         indices.sort_by(|a, b| parts[*b].1.total_cmp(&parts[*a].1));
         for i in indices {
-            let remaining = budget - seats.iter().sum::<u64>();
-            let needed = (parts[i].1.floor() as u64).saturating_sub(seats[i]);
-            seats[i] += needed.min(remaining);
+            let remaining = budget - slots.iter().sum::<u64>();
+            let needed = (parts[i].1.floor() as u64).saturating_sub(slots[i]);
+            slots[i] += needed.min(remaining);
         }
     }
     let old = |key: &str| {
@@ -67,14 +67,14 @@ fn incumbent(
     };
     let mut rank: Vec<_> = (0..parts.len()).collect();
     rank.sort_by(|a, b| {
-        let score = |i: usize| parts[i].1 - seats[i] as f64 + old(&parts[i].0);
+        let score = |i: usize| parts[i].1 - slots[i] as f64 + old(&parts[i].0);
         score(*b)
             .total_cmp(&score(*a))
             .then_with(|| parts[*a].0.cmp(&parts[*b].0))
     });
-    let spare = budget - seats.iter().sum::<u64>();
+    let spare = budget - slots.iter().sum::<u64>();
     for i in rank.into_iter().take(spare as usize) {
-        seats[i] += 1;
+        slots[i] += 1;
     }
     Allocation {
         credit: parts
@@ -83,16 +83,16 @@ fn incumbent(
             .map(|(i, (k, part))| {
                 (
                     k.clone(),
-                    ((old(k) + part - seats[i] as f64).clamp(-2.0, 2.0) * 1000.0).round_ties_even()
+                    ((old(k) + part - slots[i] as f64).clamp(-2.0, 2.0) * 1000.0).round_ties_even()
                         / 1000.0,
                 )
             })
             .collect(),
-        seats: Some(
+        slots: Some(
             parts
                 .iter()
                 .enumerate()
-                .map(|(i, (k, _))| (k.clone(), seats[i]))
+                .map(|(i, (k, _))| (k.clone(), slots[i]))
                 .collect(),
         ),
     }
@@ -123,7 +123,7 @@ fn reached_infinite_incumbent_cycle_and_candidate_service() {
         }
         old = bad.credit;
         let good = engine
-            .whole_seats(Some(&parts), &next, &mins, &order)
+            .whole_slots(Some(&parts), &next, &mins, &order)
             .unwrap();
         assert_eq!(total(&good), 9);
         assert_eq!(at(&good, "m"), 1);
@@ -150,44 +150,44 @@ fn reached_infinite_incumbent_cycle_and_candidate_service() {
 fn retained_initial_whole_minimum_order_and_credit_inputs() {
     let e = Allocator::new(10).unwrap();
     let a = allocate(e, &p(&[("x", 2.4), ("y", 0.6)]), &[]);
-    assert_eq!(a.seats, Some(m(&[("x", 2), ("y", 1)])));
+    assert_eq!(a.slots, Some(m(&[("x", 2), ("y", 1)])));
     let parts = p(&[("lead", 1.51), ("83", 1.13), ("89", 0.56)]);
     let credit = p(&[("lead", 0.4), ("83", 0.5), ("89", -1.0)]);
     assert_eq!(
-        allocate(e, &parts, &credit).seats,
+        allocate(e, &parts, &credit).slots,
         Some(m(&[("lead", 2), ("83", 1), ("89", 0)]))
     );
     let a = e
-        .whole_seats(
+        .whole_slots(
             Some(&parts),
             &credit,
             &m(&[("lead", 1), ("89", 1)]),
             &["lead".into(), "89".into()],
         )
         .unwrap();
-    assert_eq!(a.seats, Some(m(&[("lead", 1), ("83", 1), ("89", 1)])));
+    assert_eq!(a.slots, Some(m(&[("lead", 1), ("83", 1), ("89", 1)])));
     let a = e
-        .whole_seats(
+        .whole_slots(
             Some(&p(&[("lead", 0.5), ("83", 0.4), ("89", 0.2)])),
             &[],
             &m(&[("lead", 1), ("89", 1)]),
             &["lead".into(), "89".into()],
         )
         .unwrap();
-    assert_eq!(a.seats, Some(m(&[("lead", 1), ("83", 0), ("89", 0)])));
+    assert_eq!(a.slots, Some(m(&[("lead", 1), ("83", 0), ("89", 0)])));
     let a = e
-        .whole_seats(
+        .whole_slots(
             Some(&p(&[("lead", 3.2), ("83", 2.4), ("89", 0.4)])),
             &[],
             &m(&[("lead", 1), ("89", 1)]),
             &["lead".into(), "89".into()],
         )
         .unwrap();
-    assert_eq!(a.seats, Some(m(&[("lead", 3), ("83", 2), ("89", 1)])));
+    assert_eq!(a.slots, Some(m(&[("lead", 3), ("83", 2), ("89", 1)])));
     assert_eq!(
-        e.whole_seats(None, &credit, &[], &[]).unwrap(),
+        e.whole_slots(None, &credit, &[], &[]).unwrap(),
         Allocation {
-            seats: None,
+            slots: None,
             credit: vec![]
         }
     );
@@ -197,14 +197,14 @@ fn retained_initial_whole_minimum_order_and_credit_inputs() {
 fn ordered_whole_ties_and_ties_to_even_total() {
     let e = Allocator::new(1).unwrap();
     let a = e
-        .whole_seats(
+        .whole_slots(
             Some(&p(&[("y", 2.0), ("x", 2.0), ("m", 0.0)])),
             &[],
             &m(&[("m", 1)]),
             &[],
         )
         .unwrap();
-    assert_eq!(a.seats, Some(m(&[("y", 2), ("x", 1), ("m", 1)])));
+    assert_eq!(a.slots, Some(m(&[("y", 2), ("x", 1), ("m", 1)])));
     assert_eq!(total(&allocate(e, &p(&[("x", 2.5)]), &[])), 2);
     assert_eq!(total(&allocate(e, &p(&[("x", 3.5)]), &[])), 4);
     let decimals: Parts = (0..25).map(|i| (format!("p{i:02}"), 0.1)).collect();
@@ -244,8 +244,8 @@ fn retained_short_rotation_input_requires_an_explicit_tenure_disposition() {
         for _ in 0..10 {
             a = allocate(e, &parts, &a.credit);
             assert_eq!(total(&a), 2);
-            for (key, seats) in a.seats.as_ref().unwrap() {
-                if *seats > 0 {
+            for (key, slots) in a.slots.as_ref().unwrap() {
+                if *slots > 0 {
                     seen.insert(key.clone());
                 }
             }
@@ -267,7 +267,7 @@ fn small_positive_part_served_and_weighted_frequency_observed() {
     for _ in 0..5000 {
         let a = allocate(e, &parts, &credit);
         assert_eq!(total(&a), 1);
-        for (i, (_, n)) in a.seats.as_ref().unwrap().iter().enumerate() {
+        for (i, (_, n)) in a.slots.as_ref().unwrap().iter().enumerate() {
             counts[i] += *n as u32;
         }
         credit = a.credit;
@@ -293,15 +293,15 @@ fn preview_repetition_numeric_roundtrip_and_rollback() {
     assert_eq!(allocate(e, &parts, &numbers), a);
     let rolled = incumbent(&parts, &committed, &[], &[]);
     assert_ne!(
-        rolled.seats, a.seats,
+        rolled.slots, a.slots,
         "an unchanged incumbent preview is not the candidate preview"
     );
     assert_eq!(total(&rolled), 1);
     assert!(rolled.credit.iter().all(|(_, v)| (-2.0..=2.0).contains(v)));
     let restarted = allocate(e, &parts, &rolled.credit);
     assert_eq!(
-        restarted.seats,
-        incumbent(&parts, &rolled.credit, &[], &[]).seats
+        restarted.slots,
+        incumbent(&parts, &rolled.credit, &[], &[]).slots
     );
 }
 
@@ -312,10 +312,10 @@ fn funded_minimum_survives_repeated_priority_key() {
     for tenure in [1, 10, u32::MAX] {
         let allocation = Allocator::new(tenure)
             .unwrap()
-            .whole_seats(Some(&parts), &[], &mins, &["a".into(), "a".into()])
+            .whole_slots(Some(&parts), &[], &mins, &["a".into(), "a".into()])
             .unwrap();
         println!("repeated priority, tenure={tenure}: {allocation:?}");
-        assert_eq!(allocation.seats, Some(m(&[("a", 2), ("b", 0)])));
+        assert_eq!(allocation.slots, Some(m(&[("a", 2), ("b", 0)])));
         assert_eq!(total(&allocation), 2);
     }
 }
@@ -324,25 +324,25 @@ fn funded_minimum_survives_repeated_priority_key() {
 fn repeated_priority_preserves_first_order_and_unlisted_minimums() {
     let e = Allocator::new(10).unwrap();
     let constrained = e
-        .whole_seats(
+        .whole_slots(
             Some(&p(&[("a", 0.0), ("b", 0.0), ("c", 4.0)])),
             &[],
             &m(&[("a", 3), ("b", 3)]),
             &["b".into(), "b".into(), "a".into(), "b".into()],
         )
         .unwrap();
-    assert_eq!(constrained.seats, Some(m(&[("a", 1), ("b", 3), ("c", 0)])));
+    assert_eq!(constrained.slots, Some(m(&[("a", 1), ("b", 3), ("c", 0)])));
     assert_eq!(total(&constrained), 4);
 
     let unlisted = e
-        .whole_seats(
+        .whole_slots(
             Some(&p(&[("a", 0.0), ("b", 0.0), ("c", 5.0)])),
             &[],
             &m(&[("a", 2), ("b", 2), ("inactive", 1)]),
             &["b".into(), "unknown".into(), "b".into()],
         )
         .unwrap();
-    assert_eq!(unlisted.seats, Some(m(&[("a", 2), ("b", 2), ("c", 1)])));
+    assert_eq!(unlisted.slots, Some(m(&[("a", 2), ("b", 2), ("c", 1)])));
     assert_eq!(total(&unlisted), 5);
 }
 
@@ -355,17 +355,17 @@ fn capacity_and_mandatory_minimum_override_tenure_without_overallocation() {
     let zero = allocate(e, &p(&[("a", 0.1), ("b", 0.1)]), &reduced.credit);
     assert_eq!(total(&zero), 0);
     let mandatory = e
-        .whole_seats(
+        .whole_slots(
             Some(&p(&[("a", 1.51), ("b", 0.49)])),
             &first.credit,
             &m(&[("b", 2)]),
             &[],
         )
         .unwrap();
-    assert_eq!(mandatory.seats, Some(m(&[("a", 0), ("b", 2)])));
+    assert_eq!(mandatory.slots, Some(m(&[("a", 0), ("b", 2)])));
     let two = allocate(e, &p(&[("a", 0.8), ("b", 0.8), ("c", 0.4)]), &[]);
     let one = allocate(e, &p(&[("a", 0.4), ("b", 0.4), ("c", 0.2)]), &two.credit);
-    assert_eq!(one.seats, Some(m(&[("a", 1), ("b", 0), ("c", 0)])));
+    assert_eq!(one.slots, Some(m(&[("a", 1), ("b", 0), ("c", 0)])));
 }
 
 #[test]
@@ -382,22 +382,22 @@ fn malformed_or_exhausted_state_refuses_without_clamp_or_mutation() {
         9_007_199_254_740_992.0,
     ] {
         assert_eq!(
-            e.whole_seats(Some(&parts), &p(&[("a", value)]), &[], &[]),
+            e.whole_slots(Some(&parts), &p(&[("a", value)]), &[], &[]),
             Err(Error::InvalidCredit)
         );
     }
     assert_eq!(
-        e.whole_seats(Some(&p(&[("a", -0.1)])), &[], &[], &[]),
+        e.whole_slots(Some(&p(&[("a", -0.1)])), &[], &[], &[]),
         Err(Error::InvalidPart)
     );
     assert_eq!(
-        e.whole_seats(Some(&p(&[("a", 0.1), ("a", 0.2)])), &[], &[], &[]),
+        e.whole_slots(Some(&p(&[("a", 0.1), ("a", 0.2)])), &[], &[], &[]),
         Err(Error::DuplicateKey)
     );
     let credit = p(&[("a", -1025.0), ("b", 9_007_199_254_740_991.0)]);
     let original = credit.clone();
     assert_eq!(
-        e.whole_seats(Some(&parts), &credit, &[], &[]),
+        e.whole_slots(Some(&parts), &credit, &[], &[]),
         Err(Error::UnrepresentableAge)
     );
     assert_eq!(credit, original);
@@ -438,7 +438,7 @@ fn stopped_unknown_absent_and_parent_chains_are_distinct() {
         ("running".into(), StopObservation::ConfirmedNotStopped),
         ("parent".into(), StopObservation::ConfirmedStopped),
     ]);
-    let out = seat_holders(&instances, &parents, &listed, &observations);
+    let out = slot_holders(&instances, &parents, &listed, &observations);
     assert!(
         !out.contains_key("child") && !out.contains_key("listed") && !out.contains_key("cycle")
     );
@@ -446,16 +446,16 @@ fn stopped_unknown_absent_and_parent_chains_are_distinct() {
         assert_eq!(out.get(key).map(String::as_str), Some("parent"));
     }
     assert_ne!(StopObservation::Unknown, StopObservation::Absent);
-    let empty = seat_holders(&["child".into()], &parents, &listed, &BTreeMap::new());
+    let empty = slot_holders(&["child".into()], &parents, &listed, &BTreeMap::new());
     assert_eq!(empty.get("child").map(String::as_str), Some("parent"));
 }
 
 #[test]
 fn negative_zero_parts_and_credits_preserve_lexical_tie_breaking() {
     let e = Allocator::new(3).unwrap();
-    // With a zero-part tie broken lexically under legacy mode (spare seat goes to "a", not "b").
+    // With a zero-part tie broken lexically under legacy mode (spare slot goes to "a", not "b").
     let pos = e
-        .whole_seats(
+        .whole_slots(
             Some(&p(&[("a", 0.0), ("b", 0.0), ("c", 1.0)])),
             &p(&[("a", 0.0), ("b", 0.0), ("c", -1.0)]),
             &[],
@@ -463,7 +463,7 @@ fn negative_zero_parts_and_credits_preserve_lexical_tie_breaking() {
         )
         .unwrap();
     let neg = e
-        .whole_seats(
+        .whole_slots(
             Some(&p(&[("a", -0.0), ("b", 0.0), ("c", 1.0)])),
             &p(&[("a", -0.0), ("b", 0.0), ("c", -1.0)]),
             &[],
@@ -472,9 +472,9 @@ fn negative_zero_parts_and_credits_preserve_lexical_tie_breaking() {
         .unwrap();
     assert_eq!(neg, pos);
 
-    // Direct zero-weight comparison with minimum forcing a spare seat onto the lexical winner.
+    // Direct zero-weight comparison with minimum forcing a spare slot onto the lexical winner.
     let pos_min = e
-        .whole_seats(
+        .whole_slots(
             Some(&p(&[("a", 0.0), ("b", 0.0), ("c", 2.0)])),
             &[],
             &m(&[("c", 1)]),
@@ -482,7 +482,7 @@ fn negative_zero_parts_and_credits_preserve_lexical_tie_breaking() {
         )
         .unwrap();
     let neg_min = e
-        .whole_seats(
+        .whole_slots(
             Some(&p(&[("a", -0.0), ("b", 0.0), ("c", 2.0)])),
             &[],
             &m(&[("c", 1)]),
@@ -491,9 +491,9 @@ fn negative_zero_parts_and_credits_preserve_lexical_tie_breaking() {
         .unwrap();
     assert_eq!(neg_min, pos_min);
     assert_eq!(
-        e.whole_seats(Some(&p(&[("a", -0.0), ("b", 0.0)])), &[], &[], &[])
+        e.whole_slots(Some(&p(&[("a", -0.0), ("b", 0.0)])), &[], &[], &[])
             .unwrap(),
-        e.whole_seats(Some(&p(&[("a", 0.0), ("b", 0.0)])), &[], &[], &[])
+        e.whole_slots(Some(&p(&[("a", 0.0), ("b", 0.0)])), &[], &[], &[])
             .unwrap()
     );
 }
@@ -505,10 +505,10 @@ fn large_bucket_count_allocates_in_n_log_n() {
     let parts: Parts = (0..n).map(|i| (format!("k{i:05}"), 0.25)).collect();
     let mins: Minimums = (0..1_000).map(|i| (format!("k{:05}", i * 10), 1)).collect();
     let order: Vec<String> = (0..500).map(|i| format!("k{:05}", i * 20)).collect();
-    let first = e.whole_seats(Some(&parts), &[], &mins, &order).unwrap();
+    let first = e.whole_slots(Some(&parts), &[], &mins, &order).unwrap();
     assert_eq!(total(&first), (n as u64) / 4);
     let second = e
-        .whole_seats(Some(&parts), &first.credit, &mins, &order)
+        .whole_slots(Some(&parts), &first.credit, &mins, &order)
         .unwrap();
     assert_eq!(total(&second), (n as u64) / 4);
 }

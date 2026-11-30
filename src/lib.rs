@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type Parts = Vec<(String, f64)>;
 pub type Credits = Vec<(String, f64)>;
-pub type Seats = Vec<(String, u64)>;
+pub type Slots = Vec<(String, u64)>;
 pub type Minimums = Vec<(String, u64)>;
 
 const TAG: u64 = 1024;
@@ -27,7 +27,7 @@ pub enum Error {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Allocation {
-    pub seats: Option<Seats>,
+    pub slots: Option<Slots>,
     pub credit: Credits,
 }
 
@@ -114,7 +114,7 @@ fn baseline(
     order: &[String],
     total: u64,
 ) -> Vec<u64> {
-    let mut seats = vec![0; part_vals.len()];
+    let mut slots = vec![0; part_vals.len()];
     let active: BTreeMap<&str, u64> = mins
         .iter()
         .filter(|(key, n)| *n != 0 && part_index.contains_key(key.as_str()))
@@ -140,19 +140,19 @@ fn baseline(
     for key in sequence {
         let i = part_index[key];
         let granted = active[key].min(total - allocated);
-        seats[i] = granted;
+        slots[i] = granted;
         allocated += granted;
     }
     let mut whole: Vec<_> = (0..part_vals.len()).collect();
     whole.sort_by(|a, b| part_vals[*b].total_cmp(&part_vals[*a]));
     for i in whole {
-        let needed = (part_vals[i].floor() as u64).saturating_sub(seats[i]);
+        let needed = (part_vals[i].floor() as u64).saturating_sub(slots[i]);
         let remaining = total - allocated;
         let add = needed.min(remaining);
-        seats[i] += add;
+        slots[i] += add;
         allocated += add;
     }
-    seats
+    slots
 }
 
 /// No operating default: the caller must explicitly select a positive tenure.
@@ -173,7 +173,7 @@ impl Allocator {
     /// Pure evaluation. Discarding returned credit is a noncommitting preview.
     /// Commit the returned credit only with the caller's actual successful state write.
     /// Repeated minimum-priority keys take effect only at their first occurrence.
-    pub fn whole_seats(
+    pub fn whole_slots(
         &self,
         parts: Option<&[(String, f64)]>,
         credit: &[(String, f64)],
@@ -182,7 +182,7 @@ impl Allocator {
     ) -> Result<Allocation, Error> {
         let Some(parts) = parts.filter(|p| !p.is_empty()) else {
             return Ok(Allocation {
-                seats: None,
+                slots: None,
                 credit: vec![],
             });
         };
@@ -268,10 +268,10 @@ impl Allocator {
         for i in rank.into_iter().take(left as usize) {
             selected[i] = true;
         }
-        let mut seats = Vec::with_capacity(parts.len());
+        let mut slots = Vec::with_capacity(parts.len());
         let mut new_credit = Vec::with_capacity(parts.len());
         for (i, (key, _)) in parts.iter().enumerate() {
-            seats.push((key.clone(), base[i] + u64::from(selected[i])));
+            slots.push((key.clone(), base[i] + u64::from(selected[i])));
             let next = if selected[i] {
                 let n = if protected[i] {
                     match states[i] {
@@ -294,7 +294,7 @@ impl Allocator {
             new_credit.push((key.clone(), next));
         }
         Ok(Allocation {
-            seats: Some(seats),
+            slots: Some(slots),
             credit: new_credit,
         })
     }
@@ -313,7 +313,7 @@ pub enum StopObservation {
 
 /// Keys and parent links must already be normalized/resolved by the existing caller.
 /// No filesystem normalization or instance/ledger/keepgoing decoding occurs here.
-pub fn seat_holders(
+pub fn slot_holders(
     instances: &[String],
     parents: &BTreeMap<String, Option<String>>,
     listed: &BTreeSet<String>,

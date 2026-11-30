@@ -9,7 +9,7 @@
 The existing state object keeps only target and a per-instance numeric credit
 object. This candidate adds no field, special key, cache or state file. Keys,
 minimums, explicit minimum order and ordered whole-part ties retain their input
-meaning. Total seats use compensated summation followed by ties-to-even rounding.
+meaning. Total slots use compensated summation followed by ties-to-even rounding.
 Nonnegative finite parts and exact-integer-representable totals are required.
 
 Numbers in [-2,2] are legacy credits. When all active entries are legacy or absent,
@@ -34,7 +34,7 @@ Forced contraction retains older eligible tenures first, with lexical ties. A
 mandatory minimum or capacity change can override tenure. Free awards rank
 (waiting age+1)*full input part, then lexical key. Expired holders restart at age0;
 new arrivals have no fabricated history. This is explicitly full-part weighting,
-not the old remainder/deficit average. It may change average extra-seat shares
+not the old remainder/deficit average. It may change average extra-slot shares
 after baseline allocation. That tradeoff requires independent policy review.
 
 The example tenure10 is exercised only in controls. There is no default tenure,
