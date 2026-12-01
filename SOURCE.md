@@ -14,15 +14,32 @@ and aggregate rotation-room output were read as evidence, never executed or
 copied into this repository. No private weights, runtime records or sessions are
 included. The production library has no Python, parser or external dependency.
 
-No host/Cargo/publication integration is included. Existing unmerged owner work
-overlaps those seams. A future legitimate binding must use the registered native
-bridge and canonical runtime observation source, preserve the numeric object and
-ordered entries, and cover preview, committed allocation and original publisher
-together. This repository establishes neither that binding nor operating adoption.
-
-The reached native JSON object representation uses a BTreeMap. A future bridge
-must preserve the original parts object's insertion order explicitly through the
-existing C object API; converting it to that sorted object first would alter
-minimum-constrained whole-part ties. Ordered entry vectors in this library are
-not a replacement JSON schema. The original resource publication signature
+No host/Cargo/publication integration is included. This repository establishes
+neither a binding nor operating adoption. Ordered entry vectors in this library
+are not a replacement JSON schema. The original resource publication signature
 excludes credit, so a credit-only age increment is not itself a signature edge.
+
+## Current production reference
+
+Production was re-read at machine-tools
+`580324186f1c086e92db7fa35244ba715bca929b`. The incumbent `slots.py` cited above
+no longer exists there: it was retired by
+`b30874a3137f834a9566d5e8419a88e4ae6740b7`, so the pinned file and line numbers
+are historical evidence only. Ordered-part capture and repeated-minimum
+normalization were resolved in `rust-slots-delivery` by
+`72c8fbf2df0f87fea91131e25a5a96c882b05762`; this crate's ordered entries are not
+needed for that and must not be bound to it.
+
+Production's spare rotation, when its host configuration selects it, is its own
+reducer in `rust-slots-delivery/src/inference/spare_rotation.rs`. It persists a separate
+`_spare_rotation` object (schema 1: `hold_passes`, `waits`, `held`), and current
+sources carry a numeric `pass_index` instead of the per-instance credit object
+this candidate encodes. The candidate's tagged numeric credits therefore have no
+reader, migration or rollback path in current production. See REPRESENTATION.md.
+
+Membus v2 storage and reads (SDK lineage ancestral to Membus
+`b9efc4e18f8dadc0958acf8313803fde5be7cfa8`, whose keys-only prefix scans walk a
+key directory) and the qualified Codex `0.172.0` codec and rate history are used
+only inside machine-tools. This crate opens no store, bus or model protocol, and
+has no database, Membus or Codex dependency; `tests/boundary.rs` refuses any
+package other than this crate in its manifest or lockfile.

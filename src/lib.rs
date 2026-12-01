@@ -1,7 +1,7 @@
 //! Pure, unselected allocation candidate. No files, processes, clocks or runtime readers.
 //!
-//! Ordered entries stand for the existing caller's objects, not JSON arrays. A future
-//! binding must preserve object insertion order and the numeric credit object. See
+//! Ordered entries stand for the identified incumbent caller's objects, not JSON arrays.
+//! That caller is retired and current production has no binding for this candidate. See
 //! REPRESENTATION.md for the explicit candidate wire semantics and migration limits.
 
 use std::collections::{BTreeMap, BTreeSet};

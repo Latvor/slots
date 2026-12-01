@@ -77,7 +77,11 @@ next pass clamps them back to [-2,2], preserving the old state shape and budget
 rules; it loses candidate tenure/age. The controls exercise this through a
 test-only incumbent equation model. They do not qualify the real installed
 interpreter, publisher, command context or an operating rollback. Real caller
-and rollback encounters remain separate prerequisites.
+and rollback encounters remain separate prerequisites. This rollback reasoning
+concerns only the identified incumbent, which machine-tools has since retired.
+Current production carries a numeric pass index and its own `_spare_rotation`
+object instead of the per-instance credit object, so nothing in it reads,
+migrates or rolls back these tagged credits (see SOURCE.md).
 
 Demand pass-down belongs to the existing caller. This candidate protects a
 nominal spare award, not a physical recipient after demand transfers. It neither
