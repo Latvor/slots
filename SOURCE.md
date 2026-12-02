@@ -54,3 +54,20 @@ pure reimplementation from read evidence, not a copy, and production does not ca
 It does not read Membus, the demand directory, provider meters or the status
 executable, and it does not supply the missing demand source or account capacities that
 keep the live preview incomplete. No binding or live command switch is established here.
+
+## Native record binding relationship
+
+`src/native.rs` models, from read evidence, the record contracts published by machine-tools
+`a8d722e1063447d0f689cc1333726a02a12709c1`: `rust-slots-delivery/src/host/stage_sources.rs`
+(coverage `native-source-window/v1` at `coverage/<source>`, event keys
+`event/<ms:016>/<position:020>-<sha256(line)>`, demand keys `demand/<sha256(instance)>`,
+quota state rows `state/<profile>` checked against the owner's receipt within 300 s),
+`stage_producer.rs` (before/after coverage fence) and `storage/membus_v2.rs`
+`publish_source_window` (publisher identity in coverage, version guards, exact readback).
+`Plan::transaction` emits the serde wire form of Membus `src/types/core.rs` and
+`src/transport/http/transaction.rs` at Membus `04a6950` (`Ack::Flush`,
+`ExpectedVersion::{Absent, Version}`, `MutationOp::Put`, byte-array keys, `lease_guards`).
+Rotation subjects are the owner's `pillar` field. The `native-slots-stage/v1` receipt is
+defined here; production has no reader or writer for it, no host calls this module and no
+live command is switched. The JSON reader/writer and SHA-256 are local, so the crate stays
+dependency-free and opens no store or embedded database (FD-34).

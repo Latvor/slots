@@ -13,6 +13,7 @@
 //! show what is missing, but [`Snapshot::require_complete`] refuses it. A missing
 //! or incomplete source never certifies an empty window.
 
+use crate::json::{Writer, zero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -421,10 +422,6 @@ fn in_window(t: f64, at: f64, horizon: f64) -> bool {
     t >= at - horizon && t <= at
 }
 
-fn zero(value: f64) -> f64 {
-    if value == 0.0 { 0.0 } else { value }
-}
-
 /// Produce the stage for one pass from inputs read under one pass lock.
 pub fn produce(input: &Input) -> Result<Snapshot, StageError> {
     let at = input.at;
@@ -831,76 +828,6 @@ pub fn parity(a: &Snapshot, b: &Snapshot) -> bool {
     a.canonical() == b.canonical()
 }
 
-#[derive(Default)]
-struct Writer {
-    out: String,
-    fresh: bool,
-}
-
-impl Writer {
-    fn sep(&mut self) {
-        if !self.fresh {
-            self.out.push(',');
-        }
-        self.fresh = false;
-    }
-    fn open(&mut self, c: char) {
-        self.out.push(c);
-        self.fresh = true;
-    }
-    fn close(&mut self, c: char) {
-        self.out.push(c);
-        self.fresh = false;
-    }
-    fn item(&mut self) {
-        self.sep();
-    }
-    fn key(&mut self, key: &str) {
-        self.sep();
-        self.quote(key);
-        self.out.push(':');
-    }
-    fn raw(&mut self, text: &str) {
-        self.out.push_str(text);
-    }
-    fn num(&mut self, value: f64) {
-        // Inputs are validated finite; Display is the shortest round-trip form.
-        self.out.push_str(&format!("{}", zero(value)));
-    }
-    fn str(&mut self, text: &str) {
-        self.quote(text);
-    }
-    fn opt_str(&mut self, text: Option<&str>) {
-        match text {
-            Some(t) => self.quote(t),
-            None => self.out.push_str("null"),
-        }
-    }
-    fn strs(&mut self, values: &[String]) {
-        self.open('[');
-        for v in values {
-            self.item();
-            self.quote(v);
-        }
-        self.close(']');
-    }
-    fn quote(&mut self, text: &str) {
-        self.out.push('"');
-        for c in text.chars() {
-            match c {
-                '"' => self.out.push_str("\\\""),
-                '\\' => self.out.push_str("\\\\"),
-                '\n' => self.out.push_str("\\n"),
-                '\r' => self.out.push_str("\\r"),
-                '\t' => self.out.push_str("\\t"),
-                c if (c as u32) < 0x20 => self.out.push_str(&format!("\\u{:04x}", c as u32)),
-                c => self.out.push(c),
-            }
-        }
-        self.out.push('"');
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -978,17 +905,5 @@ mod tests {
     #[test]
     fn instance_keys_normalize_separators_and_case() {
         assert_eq!(instance_key(r"D:\Work\Alpha"), "d:/work/alpha");
-    }
-
-    #[test]
-    fn canonical_escapes_strings_and_negative_zero() {
-        let mut w = Writer::default();
-        w.open('[');
-        w.item();
-        w.str("a\"b\\c\n\u{1}");
-        w.item();
-        w.num(-0.0);
-        w.close(']');
-        assert_eq!(w.out, r#"["a\"b\\c\n\u0001",0]"#);
     }
 }

@@ -48,7 +48,9 @@ fn lockfile_holds_only_this_package() {
 // The stage producer consumes already-read inputs at a supplied pass clock. Library
 // sources must not open files, spawn processes, reach a network, read a clock or name
 // an embedded database engine (FD-34: zero SQLite).
-const SOURCES: [(&str, &str); 2] = [
+// The native binding decodes Membus v2 records the host already read; it holds no
+// bus client either, so it is held to the same purity.
+const SOURCES: [(&str, &str); 5] = [
     (
         "src/lib.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs")),
@@ -57,7 +59,50 @@ const SOURCES: [(&str, &str); 2] = [
         "src/stage.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/stage.rs")),
     ),
+    (
+        "src/native.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/native.rs")),
+    ),
+    (
+        "src/json.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/json.rs")),
+    ),
+    (
+        "src/sha256.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/sha256.rs")),
+    ),
 ];
+
+const TESTS: [(&str, &str); 4] = [
+    (
+        "tests/boundary.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/boundary.rs")),
+    ),
+    (
+        "tests/controls.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/controls.rs")),
+    ),
+    (
+        "tests/stage.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stage.rs")),
+    ),
+    (
+        "tests/native.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/native.rs")),
+    ),
+];
+
+// Retired names must not return in library or test sources.
+#[test]
+fn sources_carry_no_retired_names() {
+    let retired = [concat!("s", "eat"), concat!("work", "room")];
+    for (path, source) in SOURCES.iter().chain(&TESTS) {
+        let lower = source.to_lowercase();
+        for name in retired {
+            assert!(!lower.contains(name), "{path} names retired {name}");
+        }
+    }
+}
 
 #[test]
 fn library_sources_stay_pure() {
