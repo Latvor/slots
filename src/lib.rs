@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod stage;
+
 pub type Parts = Vec<(String, f64)>;
 pub type Credits = Vec<(String, f64)>;
 pub type Slots = Vec<(String, u64)>;

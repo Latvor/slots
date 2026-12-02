@@ -25,10 +25,28 @@ only children with supplied `ConfirmedStopped` evidence. Its observation enum is
 a consumer boundary, not a canonical runtime reader or authentication mechanism.
 The canonical runtime adapter and actual caller adoption remain unavailable.
 
+`stage::produce` is a pure stage snapshot producer for one pass clock. The caller
+reads each owner's coverage attestation, the quota and rotation event windows, demand
+rows and inference pool measurements, then the attestations again, under its own pass
+lock, and supplies them in memory. The producer refuses a stage whose coverage moved
+between the two reads, keeps only recognized events inside each window (quota 1 h,
+rotation 2 h, demand 180 s), keys demand by normalized instance and orders everything
+canonically. A source is covered only by a complete attestation reaching back over its
+horizon and ending at most 60 s before the clock; an absent attestation never certifies
+an empty window. Incomplete stages are still produced for previews, but
+`Snapshot::require_complete` refuses them with every gap (for example absent demand or
+an unknown pool capacity). `Snapshot::canonical`, `digest` and `stage::parity` let a
+caller compare a native stage with an existing producer before switching a live
+command. Pool, profile, subject and instance names are opaque caller strings. The
+module opens no store, bus, file, process or clock; reading the sources, holding the
+pass lock and switching any scheduled command remain the host's job.
+
 Run `cargo test -j 4 --offline --locked --all-targets` with the committed
 dependency-free lockfile. Windows MSVC builds need an existing configured MSVC/SDK
 environment; this library selects or installs no compiler toolchain. Reuse the
-crate's `target/` directory for builds and keep test logs separately. The controls
+crate's `target/` directory for builds and keep test logs separately. The allocator controls
 discriminate an identified incumbent starvation cycle, tenure churn, compatibility inputs,
 capacity/minimum precedence, rounding, preview, numeric migration/rollback and
-stopped/unknown/absent distinctions. They do not execute Python or operating data.
+stopped/unknown/absent distinctions. They do not execute Python or operating data. `tests/stage.rs` covers stage
+coverage, windows, demand, pools, refusals and canonical parity; `tests/boundary.rs`
+also refuses file, process, network, clock and embedded database use in library sources.

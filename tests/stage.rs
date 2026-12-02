@@ -1,0 +1,536 @@
+// Integration controls for the pure stage producer. Every input is supplied in
+// memory; no store, bus, file, process or clock is read.
+use slots_allocator::stage::*;
+
+const AT: f64 = 1_796_160_000.0;
+
+fn covered(source: Source) -> Attestation {
+    Attestation {
+        complete: true,
+        since: AT - source.horizon() - 5.0,
+        until: AT - 2.0,
+        version: 100 + source as u64,
+    }
+}
+
+fn all_covered() -> Attestations {
+    Attestations {
+        quota: Some(covered(Source::Quota)),
+        rotation: Some(covered(Source::Rotation)),
+        demand: Some(covered(Source::Demand)),
+    }
+}
+
+fn q(age: f64, kind: QuotaKind, profile: Option<&str>) -> QuotaEvent {
+    QuotaEvent {
+        at: AT - age,
+        kind,
+        profile: profile.map(str::to_string),
+    }
+}
+
+fn r(age: f64, kind: RotationKind, subject: Option<&str>) -> RotationEvent {
+    RotationEvent {
+        at: AT - age,
+        kind,
+        subject: subject.map(str::to_string),
+    }
+}
+
+fn d(age: f64, instance: &str, running: u64, could_use: u64, waiting: bool) -> DemandRow {
+    DemandRow {
+        at: AT - age,
+        instance: instance.to_string(),
+        running,
+        could_use,
+        waiting,
+        max_acting: Some(4),
+    }
+}
+
+fn pool(name: &str, profiles: &[&str], capacity: Option<f64>, usage: Option<f64>) -> Pool {
+    Pool {
+        name: name.to_string(),
+        profiles: profiles.iter().map(|p| p.to_string()).collect(),
+        capacity,
+        usage,
+    }
+}
+
+fn complete_input() -> Input {
+    Input {
+        at: AT,
+        before: all_covered(),
+        after: all_covered(),
+        quota: vec![
+            q(30.0, QuotaKind::Choose, Some("p1")),
+            q(40.0, QuotaKind::Choose, None),
+            q(50.0, QuotaKind::ChooseWait, Some("p2")),
+            q(60.0, QuotaKind::RotationRequest, Some("p1")),
+            q(70.0, QuotaKind::Closed, Some("p2")),
+            q(80.0, QuotaKind::Opened, Some("p1")),
+            q(1200.0, QuotaKind::RotationRequest, Some("p1")),
+        ],
+        rotation: vec![
+            r(100.0, RotationKind::Rotate, Some("h1")),
+            r(200.0, RotationKind::RotateRefused, Some("h1")),
+            r(300.0, RotationKind::RotateFailed, Some("h2")),
+            r(400.0, RotationKind::RotationCommitted, Some("h1")),
+            r(500.0, RotationKind::SafetyNetCatch, None),
+            r(600.0, RotationKind::RotationHeld, Some("h3")),
+            r(5000.0, RotationKind::RotationHeld, Some("h3")),
+            r(5000.0, RotationKind::Rotate, Some("h1")),
+        ],
+        demand: vec![
+            d(10.0, r"D:\Work\Alpha", 2, 5, false),
+            d(20.0, "d:/work/beta", 1, 3, true),
+        ],
+        pools: vec![
+            pool("pool-b", &["p3"], Some(4.0), Some(1.5)),
+            pool("pool-a", &["p2", "p1"], Some(10.0), Some(3.25)),
+        ],
+    }
+}
+
+fn reversed(mut input: Input) -> Input {
+    input.quota.reverse();
+    input.rotation.reverse();
+    input.demand.reverse();
+    input.pools.reverse();
+    input
+}
+
+#[test]
+fn fresh_complete_stage_carries_every_source() {
+    let stage = produce(&complete_input()).unwrap();
+    assert!(stage.is_complete(), "gaps: {:?}", stage.gaps);
+    assert!(stage.require_complete().is_ok());
+    for source in Source::ALL {
+        assert_eq!(stage.coverage[&source], Coverage::Covered);
+        assert_eq!(stage.versions[&source], 100 + source as u64);
+    }
+    assert_eq!(stage.quota.len(), 7);
+    assert_eq!(stage.rotation.len(), 8);
+    assert_eq!(stage.demand.len(), 2);
+    assert_eq!(stage.dropped, 0);
+    assert!(stage.quota.windows(2).all(|w| w[0].at <= w[1].at));
+    assert!(stage.rotation.windows(2).all(|w| w[0].at <= w[1].at));
+
+    assert_eq!(
+        stage.quota_counts,
+        QuotaCounts {
+            choices: 2,
+            waits: 2,
+            rotation_requests: 2,
+            opened: 1,
+            closed: 1,
+        }
+    );
+    let rc = &stage.rotation_counts;
+    // The rotate 5000 s ago is in the window but outside the one-hour summary.
+    assert_eq!((rc.done, rc.refused_or_failed), (1, 2));
+    assert_eq!((rc.committed, rc.safety_net), (1, 1));
+    // Holds span the whole rotation window.
+    let hold = rc.holds["h3"];
+    assert_eq!(
+        (hold.n, hold.first, hold.last),
+        (2, AT - 5000.0, AT - 600.0)
+    );
+}
+
+#[test]
+fn pools_are_ordered_measured_and_pressured_by_their_own_profiles() {
+    let stage = produce(&complete_input()).unwrap();
+    let names: Vec<&str> = stage.pools.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["pool-a", "pool-b"]);
+    let a = &stage.pools[0];
+    assert_eq!(a.profiles, ["p1", "p2"]);
+    assert_eq!(
+        a.measure,
+        Measure::Measured {
+            capacity: 10.0,
+            usage: 3.25,
+            free: 6.75,
+            draining: false,
+        }
+    );
+    // The request 1200 s ago is outside the pressure horizon.
+    assert_eq!(a.rotation_requests, 1);
+    assert_eq!(a.closed, ["p2"]);
+    assert_eq!(a.opened, ["p1"]);
+    let b = &stage.pools[1];
+    assert_eq!(
+        (b.rotation_requests, b.closed.len(), b.opened.len()),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn live_preview_without_demand_or_capacity_is_refused_but_still_staged() {
+    // The recorded live preview: quota and the empty rotation window are
+    // attested, demand has no attestation and the account pool is unknown.
+    let mut input = complete_input();
+    input.before.demand = None;
+    input.after.demand = None;
+    input.rotation.clear();
+    input.demand.clear();
+    input.pools = vec![
+        pool("inference", &["p1", "p2"], None, None),
+        pool("inference-alt", &["p3"], Some(6.0), Some(2.0)),
+    ];
+    let stage = produce(&input).unwrap();
+    assert!(!stage.is_complete());
+    assert_eq!(stage.coverage[&Source::Rotation], Coverage::Covered);
+    assert_eq!(stage.coverage[&Source::Demand], Coverage::Absent);
+    assert!(!stage.versions.contains_key(&Source::Demand));
+    assert_eq!(stage.quota.len(), 7);
+    assert_eq!(stage.pools[0].measure, Measure::Unknown);
+    let refusal = stage.require_complete().unwrap_err();
+    assert_eq!(
+        refusal.0,
+        vec![
+            Gap::Source(Source::Demand, Coverage::Absent),
+            Gap::CapacityUnknown("inference".into()),
+        ]
+    );
+    assert_eq!(
+        refusal.to_string(),
+        "stage is incomplete: demand coverage is absent; \
+         inference pool inference capacity is unknown"
+    );
+}
+
+#[test]
+fn an_attested_empty_window_is_complete_but_no_attestation_never_is() {
+    let mut input = complete_input();
+    input.quota.clear();
+    input.rotation.clear();
+    input.demand.clear();
+    assert!(produce(&input).unwrap().is_complete());
+
+    for source in Source::ALL {
+        let mut missing = complete_input();
+        for set in [&mut missing.before, &mut missing.after] {
+            match source {
+                Source::Quota => set.quota = None,
+                Source::Rotation => set.rotation = None,
+                Source::Demand => set.demand = None,
+            }
+        }
+        let stage = produce(&missing).unwrap();
+        assert_eq!(stage.gaps, vec![Gap::Source(source, Coverage::Absent)]);
+    }
+}
+
+#[test]
+fn every_coverage_defect_is_a_distinct_gap() {
+    let cases = [
+        (
+            Attestation {
+                complete: false,
+                ..covered(Source::Quota)
+            },
+            Coverage::Incomplete,
+        ),
+        (
+            Attestation {
+                since: AT - 10.0,
+                ..covered(Source::Quota)
+            },
+            Coverage::Short,
+        ),
+        (
+            Attestation {
+                until: AT - 61.0,
+                ..covered(Source::Quota)
+            },
+            Coverage::Stale,
+        ),
+        (
+            Attestation {
+                until: AT + 1.0,
+                ..covered(Source::Quota)
+            },
+            Coverage::Ahead,
+        ),
+    ];
+    for (attestation, expected) in cases {
+        let mut input = complete_input();
+        input.before.quota = Some(attestation);
+        input.after.quota = Some(attestation);
+        let stage = produce(&input).unwrap();
+        assert_eq!(stage.coverage[&Source::Quota], expected);
+        assert_eq!(stage.gaps, vec![Gap::Source(Source::Quota, expected)]);
+    }
+}
+
+#[test]
+fn coverage_that_moves_under_the_pass_lock_refuses_the_stage() {
+    let mut input = complete_input();
+    input.after.rotation = Some(Attestation {
+        version: 999,
+        ..covered(Source::Rotation)
+    });
+    assert_eq!(
+        produce(&input),
+        Err(StageError::CoverageMoved(Source::Rotation))
+    );
+
+    let mut appeared = complete_input();
+    appeared.before.demand = None;
+    assert_eq!(
+        produce(&appeared),
+        Err(StageError::CoverageMoved(Source::Demand))
+    );
+    assert_eq!(
+        StageError::CoverageMoved(Source::Demand).to_string(),
+        "demand coverage moved during stage acquisition"
+    );
+}
+
+#[test]
+fn windows_keep_inclusive_edges_and_drop_old_and_future_rows() {
+    let mut input = complete_input();
+    input.quota = vec![
+        q(QUOTA_HORIZON_S, QuotaKind::Choose, Some("p1")),
+        q(QUOTA_HORIZON_S + 0.5, QuotaKind::Choose, Some("p1")),
+        q(0.0, QuotaKind::Opened, Some("p1")),
+        q(-1.0, QuotaKind::Opened, Some("p1")),
+    ];
+    input.rotation = vec![
+        r(ROTATION_HORIZON_S, RotationKind::Rotate, None),
+        r(ROTATION_HORIZON_S + 1.0, RotationKind::Rotate, None),
+    ];
+    input.demand = vec![
+        d(DEMAND_HORIZON_S, "edge", 1, 1, false),
+        d(DEMAND_HORIZON_S + 1.0, "old", 1, 1, false),
+        d(-1.0, "future", 1, 1, false),
+    ];
+    let stage = produce(&input).unwrap();
+    assert_eq!(stage.quota.len(), 2);
+    assert_eq!(stage.rotation.len(), 1);
+    assert_eq!(stage.demand.keys().collect::<Vec<_>>(), ["edge"]);
+    assert_eq!(stage.dropped, 5);
+    assert!(stage.is_complete());
+}
+
+#[test]
+fn demand_is_keyed_by_normalized_instance_and_refuses_duplicates() {
+    let stage = produce(&complete_input()).unwrap();
+    let keys: Vec<&str> = stage.demand.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["d:/work/alpha", "d:/work/beta"]);
+    assert_eq!(stage.demand["d:/work/alpha"].instance, "d:/work/alpha");
+    assert_eq!(stage.demand["d:/work/alpha"].wanted(), 2);
+    assert_eq!(stage.demand["d:/work/beta"].wanted(), 3);
+
+    let mut duplicate = complete_input();
+    duplicate.demand.push(d(5.0, r"D:\WORK\BETA", 0, 0, false));
+    assert_eq!(
+        produce(&duplicate),
+        Err(StageError::DuplicateDemand("d:/work/beta".into()))
+    );
+
+    // A stale row does not collide with a current row for the same instance.
+    let mut stale = complete_input();
+    stale
+        .demand
+        .push(d(DEMAND_HORIZON_S + 30.0, "d:/work/beta", 0, 0, false));
+    assert_eq!(produce(&stale).unwrap().demand.len(), 2);
+
+    let mut empty = complete_input();
+    empty.demand.push(d(1.0, "", 0, 0, false));
+    assert_eq!(produce(&empty), Err(StageError::EmptyDemandInstance));
+
+    let mut nan = complete_input();
+    nan.demand[0].at = f64::NAN;
+    assert_eq!(
+        produce(&nan),
+        Err(StageError::InvalidDemand("d:/work/alpha".into()))
+    );
+}
+
+#[test]
+fn malformed_clock_times_and_attestations_refuse() {
+    for at in [f64::NAN, f64::INFINITY, -1.0] {
+        let mut input = complete_input();
+        input.at = at;
+        assert_eq!(produce(&input), Err(StageError::InvalidClock));
+    }
+    let mut quota = complete_input();
+    quota.quota[0].at = f64::NAN;
+    assert_eq!(
+        produce(&quota),
+        Err(StageError::InvalidEventTime(Source::Quota))
+    );
+    let mut rotation = complete_input();
+    rotation.rotation[0].at = f64::NEG_INFINITY;
+    assert_eq!(
+        produce(&rotation),
+        Err(StageError::InvalidEventTime(Source::Rotation))
+    );
+    let mut attestation = complete_input();
+    let bad = Attestation {
+        since: f64::NAN,
+        ..covered(Source::Quota)
+    };
+    attestation.before.quota = Some(bad);
+    attestation.after.quota = Some(bad);
+    assert_eq!(
+        produce(&attestation),
+        Err(StageError::InvalidAttestation(Source::Quota))
+    );
+}
+
+#[test]
+fn pools_refuse_invalid_quantities_and_duplicate_names() {
+    for (capacity, usage) in [
+        (Some(-1.0), Some(0.0)),
+        (Some(f64::NAN), Some(0.0)),
+        (Some(1.0), Some(f64::INFINITY)),
+        (None, Some(-0.5)),
+    ] {
+        let mut input = complete_input();
+        input.pools = vec![pool("x", &[], capacity, usage)];
+        assert_eq!(
+            produce(&input),
+            Err(StageError::InvalidPoolQuantity("x".into()))
+        );
+    }
+    let mut duplicate = complete_input();
+    duplicate
+        .pools
+        .push(pool("pool-a", &[], Some(1.0), Some(0.0)));
+    assert_eq!(
+        produce(&duplicate),
+        Err(StageError::DuplicatePool("pool-a".into()))
+    );
+    let mut unnamed = complete_input();
+    unnamed.pools.push(pool("", &[], Some(1.0), Some(0.0)));
+    assert_eq!(produce(&unnamed), Err(StageError::EmptyPoolName));
+
+    let mut none = complete_input();
+    none.pools.clear();
+    assert_eq!(produce(&none).unwrap().gaps, vec![Gap::NoPools]);
+
+    let mut usage_only = complete_input();
+    usage_only.pools = vec![pool("x", &[], None, Some(1.0))];
+    assert_eq!(
+        produce(&usage_only).unwrap().gaps,
+        vec![Gap::CapacityUnknown("x".into())]
+    );
+}
+
+#[test]
+fn an_overcommitted_pool_drains_with_no_free_capacity() {
+    let mut input = complete_input();
+    input.pools = vec![pool("x", &[], Some(2.0), Some(3.5))];
+    let stage = produce(&input).unwrap();
+    assert_eq!(
+        stage.pools[0].measure,
+        Measure::Measured {
+            capacity: 2.0,
+            usage: 3.5,
+            free: 0.0,
+            draining: true,
+        }
+    );
+}
+
+#[test]
+fn canonical_stage_is_independent_of_input_order() {
+    let a = produce(&complete_input()).unwrap();
+    let b = produce(&reversed(complete_input())).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a.canonical(), b.canonical());
+    assert_eq!(a.digest(), b.digest());
+    assert!(parity(&a, &b));
+}
+
+#[test]
+fn parity_detects_any_staged_difference() {
+    let base = produce(&complete_input()).unwrap();
+    let mut changes: Vec<Input> = Vec::new();
+    let mut later = complete_input();
+    later.at += 1.0;
+    changes.push(later);
+    let mut fewer = complete_input();
+    fewer.quota.pop();
+    changes.push(fewer);
+    let mut demand = complete_input();
+    demand.demand[0].running += 1;
+    changes.push(demand);
+    let mut usage = complete_input();
+    usage.pools[0].usage = Some(1.75);
+    changes.push(usage);
+    let mut version = complete_input();
+    let moved = Attestation {
+        version: 1,
+        ..covered(Source::Quota)
+    };
+    version.before.quota = Some(moved);
+    version.after.quota = Some(moved);
+    changes.push(version);
+    for input in changes {
+        let other = produce(&input).unwrap();
+        assert!(!parity(&base, &other));
+        assert_ne!(base.digest(), other.digest());
+    }
+}
+
+#[test]
+fn canonical_text_has_the_expected_shape() {
+    let mut input = complete_input();
+    input.quota = vec![q(1.0, QuotaKind::Choose, Some("p\"1"))];
+    input.rotation.clear();
+    input.demand = vec![d(2.0, "i", 1, 2, true)];
+    input.pools = vec![pool("x", &["p\"1"], Some(3.0), Some(1.0))];
+    let text = produce(&input).unwrap().canonical();
+    let expected = concat!(
+        r#"{"at":1796160000,"complete":true,"#,
+        r#""coverage":{"quota":"covered","rotation":"covered","demand":"covered"},"#,
+        r#""versions":{"quota":100,"rotation":101,"demand":102},"gaps":[],"#,
+        r#""quota":[{"at":1796159999,"event":"choose","profile":"p\"1"}],"#,
+        r#""rotation":[],"#,
+        r#""demand":{"i":{"at":1796159998,"running":1,"could_use":2,"waiting":true,"max_acting":4}},"#,
+        r#""pools":{"x":{"profiles":["p\"1"],"capacity_status":"measured","capacity":3,"#,
+        r#""in_use":1,"free":2,"draining":false,"rotation_requests":0,"closed":[],"opened":[]}},"#,
+        r#""waits":{"choices":1,"waits":0,"rotation_requests":0,"opened":0,"closed":0},"#,
+        r#""rotations":{"done":0,"refused_or_failed":0,"committed":0,"safety_net":0,"holds":{}},"#,
+        r#""dropped":0}"#,
+    );
+    assert_eq!(text, expected);
+}
+
+#[test]
+fn operator_facing_text_avoids_retired_nouns() {
+    let mut texts = vec![
+        produce(&complete_input()).unwrap().canonical(),
+        Refusal(vec![
+            Gap::NoPools,
+            Gap::CapacityUnknown("x".into()),
+            Gap::Source(Source::Quota, Coverage::Stale),
+        ])
+        .to_string(),
+    ];
+    for error in [
+        StageError::InvalidClock,
+        StageError::InvalidAttestation(Source::Quota),
+        StageError::CoverageMoved(Source::Rotation),
+        StageError::InvalidEventTime(Source::Demand),
+        StageError::InvalidDemand("i".into()),
+        StageError::EmptyDemandInstance,
+        StageError::DuplicateDemand("i".into()),
+        StageError::EmptyPoolName,
+        StageError::DuplicatePool("x".into()),
+        StageError::InvalidPoolQuantity("x".into()),
+    ] {
+        texts.push(error.to_string());
+    }
+    for text in texts {
+        let lower = text.to_lowercase();
+        assert!(
+            !lower.contains(concat!("se", "at")) && !lower.contains(concat!("work", "room")),
+            "retired noun in {text}"
+        );
+    }
+}

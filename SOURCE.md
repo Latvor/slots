@@ -43,3 +43,14 @@ key directory) and the qualified Codex `0.172.0` codec and rate history are used
 only inside machine-tools. This crate opens no store, bus or model protocol, and
 has no database, Membus or Codex dependency; `tests/boundary.rs` refuses any
 package other than this crate in its manifest or lockfile.
+
+## Stage producer relationship
+
+`src/stage.rs` models the stage contract of machine-tools `a8d722e1063447d0f689cc1333726a02a12709c1`
+(`rust-slots-delivery/src/host/stage_producer.rs`, `stage_events.rs`, `stage_sources.rs`):
+the quota/rotation/demand horizons, the 60 s attestation freshness, the before/after
+coverage fence, the recognized event names and demand instance normalization. It is a
+pure reimplementation from read evidence, not a copy, and production does not call it.
+It does not read Membus, the demand directory, provider meters or the status
+executable, and it does not supply the missing demand source or account capacities that
+keep the live preview incomplete. No binding or live command switch is established here.

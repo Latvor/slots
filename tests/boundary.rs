@@ -44,3 +44,40 @@ fn lockfile_holds_only_this_package() {
         );
     }
 }
+
+// The stage producer consumes already-read inputs at a supplied pass clock. Library
+// sources must not open files, spawn processes, reach a network, read a clock or name
+// an embedded database engine (FD-34: zero SQLite).
+const SOURCES: [(&str, &str); 2] = [
+    (
+        "src/lib.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs")),
+    ),
+    (
+        "src/stage.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/stage.rs")),
+    ),
+];
+
+#[test]
+fn library_sources_stay_pure() {
+    let forbidden = [
+        concat!("std::", "fs"),
+        concat!("std::", "process"),
+        concat!("std::", "net"),
+        concat!("std::", "env"),
+        concat!("System", "Time"),
+        concat!("Instant", "::"),
+        concat!("sql", "ite"),
+        concat!("unsafe", " "),
+    ];
+    for (path, source) in SOURCES {
+        let lower = source.to_lowercase();
+        for token in forbidden {
+            assert!(
+                !lower.contains(&token.to_lowercase()),
+                "{path} uses forbidden {token}"
+            );
+        }
+    }
+}
