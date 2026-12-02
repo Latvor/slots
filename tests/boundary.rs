@@ -50,7 +50,10 @@ fn lockfile_holds_only_this_package() {
 // an embedded database engine (FD-34: zero SQLite).
 // The native binding decodes Membus v2 records the host already read; it holds no
 // bus client either, so it is held to the same purity.
-const SOURCES: [(&str, &str); 6] = [
+const SOURCES: [(&str, &str); 9] = [
+    ("src/cache.rs", include_str!("../src/cache.rs")),
+    ("src/deadline.rs", include_str!("../src/deadline.rs")),
+    ("src/reservation.rs", include_str!("../src/reservation.rs")),
     (
         "src/lib.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs")),
@@ -77,7 +80,11 @@ const SOURCES: [(&str, &str); 6] = [
     ),
 ];
 
-const TESTS: [(&str, &str); 5] = [
+const TESTS: [(&str, &str); 6] = [
+    (
+        "tests/reservation.rs",
+        include_str!("../tests/reservation.rs"),
+    ),
     (
         "tests/boundary.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/boundary.rs")),

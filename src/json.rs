@@ -2,7 +2,8 @@
 //!
 //! The reader accepts exactly one RFC 8259 value, refuses duplicate object keys,
 //! unpaired surrogates, trailing bytes and nesting beyond [`MAX_DEPTH`]. Numbers
-//! are decoded as finite `f64`. The writer emits compact, deterministic text.
+//! retain unsigned integer tokens exactly and expose finite floating-point
+//! projections for measurements. The writer emits compact, deterministic text.
 
 use std::collections::BTreeMap;
 
@@ -13,6 +14,7 @@ pub(crate) const MAX_DEPTH: usize = 64;
 pub(crate) enum Value {
     Null,
     Bool(bool),
+    UInt(u64),
     Num(f64),
     Str(String),
     Arr(Vec<Value>),
@@ -43,7 +45,16 @@ impl Value {
 
     pub(crate) fn num(&self) -> Option<f64> {
         match self {
+            Value::UInt(n) => Some(*n as f64),
             Value::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Exact unsigned integer token, without a float conversion.
+    pub(crate) fn uint(&self) -> Option<u64> {
+        match self {
+            Value::UInt(n) => Some(*n),
             _ => None,
         }
     }
@@ -57,6 +68,9 @@ impl Value {
 
     /// A nonnegative integer exactly representable as `f64`.
     pub(crate) fn count(&self) -> Option<u64> {
+        if let Some(n) = self.uint() {
+            return (n <= 1 << 53).then_some(n);
+        }
         let n = self.num()?;
         (n >= 0.0 && n.fract() == 0.0 && n <= 9_007_199_254_740_992.0).then_some(n as u64)
     }
@@ -201,6 +215,9 @@ impl Parser<'_> {
             }
         }
         let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| "malformed number")?;
+        if let Ok(n) = text.parse::<u64>() {
+            return Ok(Value::UInt(n));
+        }
         let n: f64 = text.parse().map_err(|_| "malformed number")?;
         if !n.is_finite() {
             return Err("number is not finite");
@@ -380,7 +397,7 @@ mod tests {
         assert_eq!(
             v.get("a"),
             &Value::Arr(vec![
-                Value::Num(1.0),
+                Value::UInt(1),
                 Value::Num(-25.0),
                 Value::Bool(true),
                 Value::Null
@@ -421,6 +438,9 @@ mod tests {
 
     #[test]
     fn counts_are_exact_nonnegative_integers() {
+        let large = parse(b"9007199254740993").unwrap();
+        assert_eq!(large.uint(), Some(9_007_199_254_740_993));
+        assert_eq!(large.count(), None);
         assert_eq!(Value::Num(3.0).count(), Some(3));
         assert_eq!(Value::Num(3.5).count(), None);
         assert_eq!(Value::Num(-1.0).count(), None);

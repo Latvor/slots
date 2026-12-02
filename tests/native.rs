@@ -1,6 +1,8 @@
 // Controls for the native Membus v2 record binding. Every record is supplied in
 // memory exactly as a host would read it; no store, bus, file, process or clock
 // is opened. Namespaces, owners, profiles and instances are fixture strings.
+use slots_allocator::cache::{PassCache, PassRecords};
+use slots_allocator::deadline::{Clock, WeeklyRead, WeeklySnapshot, member_key};
 use slots_allocator::native::*;
 use slots_allocator::stage::{self, Coverage, Gap, Pool, Source, StageError};
 
@@ -813,4 +815,298 @@ fn confirmation_requires_the_exact_committed_readback() {
         confirm(&p, &[5], &[good.clone(), good]).unwrap_err(),
         PublishError::ReadbackMismatch(_)
     ));
+}
+
+const AT_US: u64 = 1_796_160_000_000_000;
+
+fn clock(us: u64) -> Clock {
+    Clock::new(us, us).unwrap()
+}
+
+fn weekly_rows(profile: &str, seen: u64, reset: u64, deadline: u64) -> (Record, Record) {
+    let member = member_key("backend", profile).unwrap();
+    let tuple = format!(r#"["backend","{profile}","seven_day"]"#);
+    let hash = "a".repeat(64);
+    let window = format!(
+        r#"{{"v":1,"member":{tuple},"source_id":"meter","source_cursor":"2","obs_seq":2,"reset_generation":17,"observed_resets_at":{reset},"observed_at":{seen},"raw_digest":"{hash}","quality":"known","used_ppm":100}}"#
+    );
+    let head = format!(
+        r#"{{"v":1,"member":{tuple},"override_id":"b369a6de-daff-40d6-b015-381fc0df844d","bound_resets_at":{reset},"bound_generation":17,"bound_obs_seq":1,"bound_raw_digest":"{hash}","override_deadline":{deadline},"set_at":{seen},"state":"armed","terminal_event_id":null}}"#
+    );
+    (
+        Record::new(QUOTA, &format!("window/v1/{member}"), window, 11),
+        Record::new(
+            QUOTA,
+            &format!("temp_deadline_override/v1/head/{member}"),
+            head,
+            12,
+        ),
+    )
+}
+
+fn weekly_read<'a>(
+    profile: &'a str,
+    observation: &'a Record,
+    head: Option<&'a Record>,
+) -> WeeklyRead<'a> {
+    WeeklyRead {
+        profile,
+        backend: "backend",
+        incarnation: profile,
+        observation,
+        head,
+    }
+}
+
+fn change(row: &Record, from: &str, to: &str) -> Record {
+    let mut r = row.clone();
+    let text = std::str::from_utf8(&r.value).unwrap();
+    assert!(text.contains(from));
+    r.value = text.replace(from, to).into_bytes();
+    r
+}
+
+#[test]
+fn weekly_deadlines_use_exact_owner_identity_time_and_generation() {
+    // The two adjacent microseconds round to the same binary64 value.
+    let d = (1_u64 << 53) + 1;
+    let (obs, head) = weekly_rows("p1", d - 10, d + 1000, d);
+    let resolve = |obs: &Record, head: Option<&Record>, time| {
+        WeeklySnapshot::bind(&binding(), time, &[weekly_read("p1", obs, head)])
+    };
+    assert_eq!(
+        member_key("backend", "p1").unwrap(),
+        "WyJiYWNrZW5kIiwicDEiLCJzZXZlbl9kYXkiXQ"
+    );
+    let before = resolve(&obs, Some(&head), clock(d - 1)).unwrap();
+    let h = &before.windows()["p1"];
+    assert!(h.override_active);
+    assert_eq!(
+        (h.effective_deadline_us, h.raw_reset_us, h.valid_until_us),
+        (d, d + 1000, d)
+    );
+    assert_eq!(before.weekly_hours("p1"), Some(1.0 / 3_600_000_000.0));
+    assert_eq!(before.slot_capacity_hours("p1"), Some(0.05));
+    assert!(!before.valid_at(clock(d)));
+    for t in [clock(d), clock(d + 1), Clock::new(d - 1, d).unwrap()] {
+        let s = resolve(&obs, Some(&head), t).unwrap();
+        assert!(!s.windows()["p1"].override_active);
+        assert_eq!(s.windows()["p1"].effective_deadline_us, d + 1000);
+    }
+    let retired = change(
+        &head,
+        r#""state":"armed","terminal_event_id":null"#,
+        r#""state":"retired","terminal_event_id":"event/1""#,
+    );
+    let next_generation = change(&obs, r#""reset_generation":17"#, r#""reset_generation":18"#);
+    let corrected = change(&obs, &(d + 1000).to_string(), &(d + 1001).to_string());
+    for (o, h) in [
+        (&obs, None),
+        (&obs, Some(&retired)),
+        (&next_generation, Some(&head)),
+        (&corrected, Some(&head)),
+    ] {
+        assert!(!resolve(o, h, clock(d - 1)).unwrap().windows()["p1"].override_active);
+    }
+    for bad in [
+        change(&obs, r#""known""#, r#""unknown""#),
+        change(&obs, r#""p1""#, r#""p2""#),
+        change(&obs, r#""obs_seq":2"#, r#""obs_seq":0"#),
+        change(&obs, &(d + 1000).to_string(), "9223372036854775808"),
+        change(&obs, &(d + 1000).to_string(), &format!("{}.01", d + 1000)),
+    ] {
+        assert!(resolve(&bad, Some(&head), clock(d - 1)).is_err());
+    }
+    let wrong_digest = change(
+        &change(&head, r#""bound_obs_seq":1"#, r#""bound_obs_seq":2"#),
+        &"a".repeat(64),
+        &"b".repeat(64),
+    );
+    assert!(resolve(&obs, Some(&wrong_digest), clock(d - 1)).is_err());
+    let mut foreign = head.clone();
+    foreign.namespace = STAGE.into();
+    assert!(resolve(&obs, Some(&foreign), clock(d - 1)).is_err());
+    assert!(resolve(&obs, Some(&head), clock(d - 11)).is_err());
+    let (old, _) = weekly_rows("p1", AT_US - 300_000_000, AT_US + 100, AT_US + 1);
+    assert!(resolve(&old, None, clock(AT_US)).is_ok());
+    assert!(resolve(&old, None, clock(AT_US + 1)).is_err());
+}
+
+#[test]
+fn weekly_receipt_binds_members_absence_and_source_guards() {
+    let now = clock(AT_US);
+    let (a, head) = weekly_rows("p1", AT_US - 1, AT_US + 8_000_000, AT_US + 120);
+    let (b, _) = weekly_rows("p2", AT_US - 1, AT_US + 9_000_000, AT_US + 120);
+    let (c, _) = weekly_rows("p3", AT_US - 1, AT_US + 10_000_000, AT_US + 120);
+    let stage = produce(&binding(), &acquisition()).unwrap();
+    let caller = caller_snapshot(&binding(), &caller()).unwrap();
+    let make = |head: Option<&Record>| {
+        WeeklySnapshot::bind(
+            &binding(),
+            now,
+            &[
+                weekly_read("p3", &c, None),
+                weekly_read("p1", &a, head),
+                weekly_read("p2", &b, None),
+            ],
+        )
+        .unwrap()
+    };
+    let weekly = make(Some(&head));
+    let plan = plan_with_deadlines(&binding(), &stage, &caller, None, &weekly, now).unwrap();
+    assert_eq!(plan.guards.len(), 11);
+    for (key, expected) in [
+        (a.key.clone(), Expected::Version(11)),
+        (head.key.clone(), Expected::Version(12)),
+        (
+            format!(
+                "temp_deadline_override/v1/head/{}",
+                member_key("backend", "p2").unwrap()
+            ),
+            Expected::Absent,
+        ),
+        (
+            QUOTA_STATE_COVERAGE_KEY.into(),
+            Expected::Version(caller.version),
+        ),
+    ] {
+        assert!(plan.guards.contains(&Guard {
+            namespace: QUOTA.into(),
+            key,
+            expected
+        }));
+    }
+    let baseline =
+        plan_with_deadlines(&binding(), &stage, &caller, None, &make(None), now).unwrap();
+    assert_ne!(baseline.receipt.digest, plan.receipt.digest);
+    assert_ne!(baseline.receipt.caller_digest, plan.receipt.caller_digest);
+    assert!(plan.receipt.stage.contains(r#""override_active":true"#));
+    assert_eq!(
+        Receipt::parse(&plan.puts[0].value).unwrap(),
+        confirm(&plan, &[55], &[committed(&plan, 55)]).unwrap()
+    );
+    assert!(
+        plan_with_deadlines(
+            &binding(),
+            &stage,
+            &caller,
+            None,
+            &weekly,
+            clock(AT_US + 120)
+        )
+        .is_err()
+    );
+    let partial =
+        WeeklySnapshot::bind(&binding(), now, &[weekly_read("p1", &a, Some(&head))]).unwrap();
+    assert!(plan_with_deadlines(&binding(), &stage, &caller, None, &partial, now).is_err());
+}
+
+fn pass_records(revision: u64) -> PassRecords {
+    PassRecords {
+        revision,
+        clock: clock(AT_US),
+        valid_until_us: AT_US + 5_000_000,
+        stage: acquisition(),
+        caller: caller(),
+        weekly: None,
+    }
+}
+
+#[test]
+fn cached_weekly_capacity_expires_at_the_first_source_or_deadline_boundary() {
+    for (deadline, exclusive) in [
+        (AT_US + 20, AT_US + 20),
+        (AT_US + 90_000_000, AT_US + 58_000_001),
+    ] {
+        let cache = PassCache::new(binding(), "inputs").unwrap();
+        let pass = cache
+            .get_or_load(1, clock(AT_US), |binding| {
+                let (obs, head) = weekly_rows("p1", AT_US, AT_US + 2 * 3_600_000_000, deadline);
+                let weekly = WeeklySnapshot::bind(
+                    binding,
+                    clock(AT_US),
+                    &[weekly_read("p1", &obs, Some(&head))],
+                )?;
+                let mut records = pass_records(1);
+                records.valid_until_us = AT_US + 200_000_000;
+                records.stage.pools.truncate(1);
+                let pool = &mut records.stage.pools[0];
+                pool.profiles = vec!["p1".into()];
+                pool.capacity = weekly.slot_capacity_hours("p1").map(|hours| 1.0 / hours);
+                records.weekly = Some(weekly);
+                Ok(records)
+            })
+            .unwrap();
+        let plan = pass.plan(None, clock(exclusive - 1)).unwrap();
+        assert!(plan.receipt.stage.contains(r#""capacity":20"#));
+        assert!(pass.plan(None, clock(exclusive)).is_err());
+        assert!(
+            cache
+                .get_or_load(1, clock(exclusive), |_| unreachable!())
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn a_hundred_concurrent_readers_share_one_decode_and_one_acquisition() {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let cache = PassCache::new(binding(), "inputs").unwrap();
+    let gate = Barrier::new(100);
+    let loads = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..100)
+            .map(|_| {
+                scope.spawn(|| {
+                    gate.wait();
+                    cache
+                        .get_or_load(8, clock(AT_US + 1), |_| {
+                            loads.fetch_add(1, Ordering::Relaxed);
+                            Ok(pass_records(8))
+                        })
+                        .unwrap()
+                })
+            })
+            .collect();
+        let passes: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(passes.iter().all(|p| Arc::ptr_eq(p, &passes[0])));
+    });
+    assert_eq!(loads.load(Ordering::Relaxed), 1);
+    let pass = cache
+        .get_or_load(8, clock(AT_US + 3), |_| unreachable!())
+        .unwrap();
+    let guards = pass.plan(None, clock(AT_US + 4)).unwrap().guards;
+    assert_eq!(guards.len(), 6);
+    assert!(guards.contains(&Guard {
+        namespace: STAGE.into(),
+        key: "inputs".into(),
+        expected: Expected::Version(8)
+    }));
+    assert!(pass.plan(None, clock(AT_US + 5_000_000)).is_err());
+    assert!(
+        cache
+            .get_or_load(8, clock(AT_US + 5_000_000), |_| unreachable!())
+            .is_err()
+    );
+    assert!(
+        cache
+            .get_or_load(9, clock(AT_US), |_| Ok(pass_records(8)))
+            .is_err()
+    );
+    assert!(
+        cache
+            .get_or_load(8, clock(AT_US), |_| unreachable!())
+            .is_err()
+    );
+    let replaced = cache
+        .get_or_load(9, clock(AT_US), |_| Ok(pass_records(9)))
+        .unwrap();
+    assert!(!Arc::ptr_eq(&pass, &replaced));
+    assert_eq!(
+        pass.plan(None, clock(AT_US)).unwrap_err(),
+        PublishError::PassReplaced
+    );
 }

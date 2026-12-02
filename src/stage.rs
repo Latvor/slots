@@ -651,6 +651,10 @@ impl Snapshot {
     /// whatever order their inputs arrived in, so callers can compare a native
     /// stage with an existing producer's before switching a live command.
     pub fn canonical(&self) -> String {
+        self.canonical_with_weekly(None)
+    }
+
+    pub(crate) fn canonical_with_weekly(&self, weekly: Option<&str>) -> String {
         let mut w = Writer::default();
         w.open('{');
         w.key("at");
@@ -809,6 +813,10 @@ impl Snapshot {
         w.close('}');
         w.key("dropped");
         w.raw(&self.dropped.to_string());
+        if let Some(evidence) = weekly {
+            w.key("weekly_pacing");
+            w.raw(evidence);
+        }
         w.close('}');
         w.out
     }

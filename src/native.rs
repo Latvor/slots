@@ -20,6 +20,7 @@
 //! Every refusal is fail-closed: an absent, incomplete, stale or mismatched source
 //! never certifies an empty window or a closed profile.
 
+use crate::deadline::{Clock, WeeklySnapshot};
 use crate::json::{self, Value, Writer};
 use crate::sha256;
 use crate::stage::{
@@ -311,7 +312,7 @@ fn check_record(record: &Record) -> Result<(), BindError> {
     Ok(())
 }
 
-fn decode(record: &Record) -> Result<Value, BindError> {
+pub(crate) fn decode(record: &Record) -> Result<Value, BindError> {
     check_record(record)?;
     let value = json::parse(&record.value).map_err(|reason| BindError::Malformed {
         key: record.key.clone(),
@@ -326,7 +327,7 @@ fn decode(record: &Record) -> Result<Value, BindError> {
     Ok(value)
 }
 
-fn malformed(record: &Record, reason: &'static str) -> BindError {
+pub(crate) fn malformed(record: &Record, reason: &'static str) -> BindError {
     BindError::Malformed {
         key: record.key.clone(),
         reason,
@@ -706,7 +707,7 @@ impl CallerSnapshot {
     }
 }
 
-fn valid_profile(profile: &str) -> bool {
+pub(crate) fn valid_profile(profile: &str) -> bool {
     !profile.is_empty()
         && profile.len() <= 128
         && profile
@@ -992,6 +993,9 @@ pub enum PublishError {
     Refused(Refusal),
     /// The caller snapshot was bound at a different pass clock.
     CallerClock,
+    PassReplaced,
+    MissingCoverageVersion,
+    WeeklyEvidence(&'static str),
     StageTooLarge,
     /// The supplied prior record is not the bound receipt key.
     ForeignRecord {
@@ -1020,6 +1024,9 @@ impl fmt::Display for PublishError {
         match self {
             Self::Refused(r) => write!(f, "{r}"),
             Self::CallerClock => write!(f, "caller snapshot is bound to another pass clock"),
+            Self::PassReplaced => write!(f, "cached pass has been replaced"),
+            Self::MissingCoverageVersion => write!(f, "pass has no committed coverage version"),
+            Self::WeeklyEvidence(reason) => write!(f, "weekly pacing evidence: {reason}"),
             Self::StageTooLarge => write!(f, "stage exceeds the receipt bound"),
             Self::ForeignRecord { namespace, key } => {
                 write!(f, "prior record {namespace}/{key} is not the stage receipt")
@@ -1053,11 +1060,66 @@ pub fn plan(
     caller: &CallerSnapshot,
     prior: Option<&Record>,
 ) -> Result<Plan, PublishError> {
+    plan_pass(binding, stage, caller, prior, None)
+}
+
+/// Publish a stage whose host computed pool capacities with the supplied weekly
+/// horizons. The producer supplies every contributing profile in the pool map.
+/// The host checks time at use and submits the returned source guards together.
+/// For a later publication clock, use [`crate::cache::CachedPass::plan`], which
+/// retains the original source freshness and input revision fences.
+pub fn plan_with_deadlines(
+    binding: &Binding,
+    stage: &Snapshot,
+    caller: &CallerSnapshot,
+    prior: Option<&Record>,
+    weekly: &WeeklySnapshot,
+    now: Clock,
+) -> Result<Plan, PublishError> {
+    if weekly.clock() != now {
+        return Err(PublishError::CallerClock);
+    }
+    plan_pass(binding, stage, caller, prior, Some((weekly, now)))
+}
+
+pub(crate) fn plan_pass(
+    binding: &Binding,
+    stage: &Snapshot,
+    caller: &CallerSnapshot,
+    prior: Option<&Record>,
+    weekly: Option<(&WeeklySnapshot, Clock)>,
+) -> Result<Plan, PublishError> {
     stage.require_complete().map_err(PublishError::Refused)?;
     if caller.at != stage.at {
         return Err(PublishError::CallerClock);
     }
-    let text = stage.canonical();
+    let mut source_guards = Vec::new();
+    let (text, caller_digest) = if let Some((weekly, now)) = weekly {
+        if !weekly.matches_pass(binding, stage.at) || !weekly.valid_at(now) {
+            return Err(PublishError::WeeklyEvidence(
+                "wrong pass or expired projection",
+            ));
+        }
+        let windows = weekly.windows();
+        if stage
+            .pools
+            .iter()
+            .flat_map(|p| &p.profiles)
+            .any(|p| !windows.contains_key(p))
+            || windows.keys().any(|p| !caller.profiles.contains_key(p))
+        {
+            return Err(PublishError::WeeklyEvidence("unbound profile"));
+        }
+        source_guards = coverage_guards(binding, stage, caller)?;
+        source_guards.extend(weekly.guards());
+        let evidence = weekly.canonical();
+        (
+            stage.canonical_with_weekly(Some(&evidence)),
+            sha256::hex(format!("[{},{}]", caller.canonical(), evidence).as_bytes()),
+        )
+    } else {
+        (stage.canonical(), caller.digest())
+    };
     if text.len() > MAX_STAGE_BYTES {
         return Err(PublishError::StageTooLarge);
     }
@@ -1100,17 +1162,19 @@ pub fn plan(
         previous,
         sources: stage.versions.clone(),
         caller_version: caller.version,
-        caller_digest: caller.digest(),
+        caller_digest,
         digest: sha256::hex(text.as_bytes()),
         stage: text,
     };
+    let mut guards = vec![Guard {
+        namespace: ns.into(),
+        key: RECEIPT_KEY.into(),
+        expected,
+    }];
+    guards.extend(source_guards);
     Ok(Plan {
         transition,
-        guards: vec![Guard {
-            namespace: ns.into(),
-            key: RECEIPT_KEY.into(),
-            expected,
-        }],
+        guards,
         puts: vec![Put {
             namespace: ns.into(),
             key: RECEIPT_KEY.into(),
@@ -1118,6 +1182,36 @@ pub fn plan(
         }],
         receipt,
     })
+}
+
+pub(crate) fn coverage_guards(
+    binding: &Binding,
+    stage: &Snapshot,
+    caller: &CallerSnapshot,
+) -> Result<Vec<Guard>, PublishError> {
+    let mut guards = Vec::new();
+    for source in Source::ALL {
+        let version = stage
+            .versions
+            .get(&source)
+            .copied()
+            .filter(|v| *v > 0)
+            .ok_or(PublishError::MissingCoverageVersion)?;
+        guards.push(Guard {
+            namespace: binding.namespace(source).into(),
+            key: Binding::coverage_key(source),
+            expected: Expected::Version(version),
+        });
+    }
+    if caller.version == 0 {
+        return Err(PublishError::MissingCoverageVersion);
+    }
+    guards.push(Guard {
+        namespace: binding.namespace(Source::Quota).into(),
+        key: QUOTA_STATE_COVERAGE_KEY.into(),
+        expected: Expected::Version(caller.version),
+    });
+    Ok(guards)
 }
 
 impl Plan {

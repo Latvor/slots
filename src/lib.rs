@@ -6,9 +6,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod cache;
+pub mod deadline;
 pub mod grants;
 mod json;
 pub mod native;
+pub mod reservation;
 mod sha256;
 pub mod stage;
 
@@ -225,7 +228,7 @@ impl Allocator {
             .enumerate()
             .map(|(i, p)| *p > base[i] as f64)
             .collect();
-        if !legacy {
+        if spare > 0 && !legacy {
             let mut held: Vec<_> = states
                 .iter()
                 .enumerate()
@@ -245,34 +248,36 @@ impl Allocator {
                 protected[i] = true;
             }
         }
-        let mut rank: Vec<_> = (0..parts.len())
-            .filter(|&i| !selected[i] && (legacy || eligible[i]))
-            .collect();
-        let scores: Vec<f64> = (0..parts.len())
-            .map(|i| {
-                let raw = if legacy {
-                    part_vals[i] - base[i] as f64 + credit_vals[i]
-                } else {
-                    let age = match states[i] {
-                        State::Waiting(n) => n,
-                        _ => 0,
-                    };
-                    (age as f64 + 1.0) * part_vals[i]
-                };
-                norm_zero(raw)
-            })
-            .collect();
-        rank.sort_by(|a, b| {
-            scores[*b]
-                .total_cmp(&scores[*a])
-                .then_with(|| parts[*a].0.cmp(&parts[*b].0))
-        });
         let left = spare - selected_count;
-        if left > rank.len() as u64 {
-            return Err(Error::InconsistentSpare);
-        }
-        for i in rank.into_iter().take(left as usize) {
-            selected[i] = true;
+        if left > 0 {
+            let mut rank: Vec<_> = (0..parts.len())
+                .filter(|&i| !selected[i] && (legacy || eligible[i]))
+                .collect();
+            let scores: Vec<f64> = (0..parts.len())
+                .map(|i| {
+                    let raw = if legacy {
+                        part_vals[i] - base[i] as f64 + credit_vals[i]
+                    } else {
+                        let age = match states[i] {
+                            State::Waiting(n) => n,
+                            _ => 0,
+                        };
+                        (age as f64 + 1.0) * part_vals[i]
+                    };
+                    norm_zero(raw)
+                })
+                .collect();
+            rank.sort_by(|a, b| {
+                scores[*b]
+                    .total_cmp(&scores[*a])
+                    .then_with(|| parts[*a].0.cmp(&parts[*b].0))
+            });
+            if left > rank.len() as u64 {
+                return Err(Error::InconsistentSpare);
+            }
+            for i in rank.into_iter().take(left as usize) {
+                selected[i] = true;
+            }
         }
         let mut slots = Vec::with_capacity(parts.len());
         let mut new_credit = Vec::with_capacity(parts.len());
@@ -326,23 +331,37 @@ pub fn slot_holders(
     observations: &BTreeMap<String, StopObservation>,
 ) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
+    let mut ancestors = BTreeMap::<&str, Option<&str>>::new();
+    let mut path = Vec::new();
     for child in instances {
         if listed.contains(child)
             || observations.get(child) == Some(&StopObservation::ConfirmedStopped)
         {
             continue;
         }
-        let mut seen = BTreeSet::from([child.as_str()]);
         let mut current = child.as_str();
-        while let Some(Some(parent)) = parents.get(current) {
-            if !seen.insert(parent.as_str()) {
-                break;
+        let holder = loop {
+            if listed.contains(current) {
+                break Some(current);
             }
-            if listed.contains(parent) {
-                result.insert(child.clone(), parent.clone());
-                break;
+            if let Some(known) = ancestors.get(current) {
+                break *known;
             }
+            // A repeated node on this unfinished path is an unresolved cycle.
+            ancestors.insert(current, None);
+            path.push(current);
+            let Some(Some(parent)) = parents.get(current) else {
+                break None;
+            };
             current = parent;
+        };
+        if let Some(holder) = holder {
+            for node in path.drain(..) {
+                ancestors.insert(node, Some(holder));
+            }
+            result.insert(child.clone(), holder.to_owned());
+        } else {
+            path.clear();
         }
     }
     result
