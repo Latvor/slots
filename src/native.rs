@@ -341,6 +341,12 @@ struct Window {
     rows: u64,
 }
 
+/// Decode coverage for the expected source, retaining the committed version.
+/// The caller supplies the record read from that source's coverage key.
+pub fn decode_source_window(record: &Record, source: &str) -> Result<Attestation, BindError> {
+    window(record, source).map(|window| window.attestation)
+}
+
 fn window(record: &Record, source: &str) -> Result<Window, BindError> {
     let value = decode(record)?;
     if value.get("protocol").str() != Some(SOURCE_WINDOW_PROTOCOL) {

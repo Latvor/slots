@@ -307,7 +307,14 @@ fn foreign_or_duplicated_records_refuse_the_bind() {
 fn coverage_owned_by_another_protocol_or_source_refuses() {
     let mut acq = acquisition();
     let mut other = coverage(Source::Quota, AT, 4, 101);
+    let attestation = decode_source_window(&other, "quota").unwrap();
+    assert!(attestation.complete);
+    assert_eq!(attestation.version, 101);
     other.value = coverage_value("rotation", AT - 4000.0, AT - 2.0, true, 4).into_bytes();
+    assert!(matches!(
+        decode_source_window(&other, "quota"),
+        Err(BindError::OwnerMismatch { .. })
+    ));
     acq.before[0] = other.clone();
     acq.after[0] = other;
     assert_eq!(
@@ -324,6 +331,10 @@ fn coverage_owned_by_another_protocol_or_source_refuses() {
         .replace("native-source-window/v1", "native-source-window/v0");
     acq.before[1].value = text.clone().into_bytes();
     acq.after[1].value = text.into_bytes();
+    assert!(matches!(
+        decode_source_window(&acq.before[1], "rotation"),
+        Err(BindError::ProtocolMismatch { .. })
+    ));
     assert!(matches!(bind_err(&acq), BindError::ProtocolMismatch { .. }));
 
     for broken in [
