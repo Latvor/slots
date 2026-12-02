@@ -1,0 +1,1284 @@
+// Controls for submit-and-sleep agent-slot release against retained compute
+// grants. A small in-memory scheduler model writes ticket, launch and custody
+// rows in the scheduler's wire shape (the schema strings below are fixture
+// configuration, not library constants), a compare-and-swap bus assigns
+// versions, and every pass accounts, plans, commits and confirms the slot
+// receipt exactly as a host would. Requester crashes are modelled at every
+// point of the handoff: the requester stops calling, and loss recovery or
+// settlement is all that can move its share.
+use slots_allocator::grants::*;
+use slots_allocator::native::{Expected, Guard, Put, Record};
+use std::collections::BTreeMap;
+
+const SCHED: &str = "fixture-scheduler";
+const RECEIPTS: &str = "fixture-slot-receipts";
+const OWNER: &str = "fixture-slot-owner";
+const U: u64 = UNIT;
+const AT: f64 = 1_796_160_000.0;
+const EVIDENCE: &str = "5d41402abc4b2a76b9719d911017c592aaf4c4b7a5a3f1d2c9e8b7a6f5e4d3c2";
+const TERMINAL: [&str; 9] = [
+    "done",
+    "failed",
+    "cancelled",
+    "expired",
+    "reaped",
+    "abandoned",
+    "dead",
+    "stopped",
+    "timeout",
+];
+
+fn contract() -> Contract {
+    Contract {
+        capacity_key: "meta/ranked-capacity".into(),
+        capacity_schema: "lineup.capacity-cut.v1".into(),
+        ticket_prefix: "ticket/".into(),
+        launch_prefix: "launch/".into(),
+        custody_prefix: "task-grant/".into(),
+        custody_schema: "lineup.task-grant-custody.v1".into(),
+        agent_resource: "agent".into(),
+        running_state: "running".into(),
+        terminal_states: TERMINAL.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+fn binding() -> GrantBinding {
+    GrantBinding::new(SCHED, RECEIPTS, OWNER, contract()).unwrap()
+}
+
+// ------------------------------------------------------------------- bus
+
+#[derive(Default)]
+struct Bus {
+    seq: u64,
+    kv: BTreeMap<(String, String), (Vec<u8>, u64)>,
+}
+
+impl Bus {
+    fn put(&mut self, ns: &str, key: &str, value: impl Into<Vec<u8>>) {
+        self.seq += 1;
+        self.kv
+            .insert((ns.into(), key.into()), (value.into(), self.seq));
+    }
+
+    fn get(&self, ns: &str, key: &str) -> Option<Record> {
+        self.kv
+            .get(&(ns.into(), key.into()))
+            .map(|(v, ver)| Record::new(ns, key, v.clone(), *ver))
+    }
+
+    fn scan(&self, ns: &str) -> Vec<Record> {
+        self.kv
+            .iter()
+            .filter(|((n, _), _)| n == ns)
+            .map(|((n, k), (v, ver))| Record::new(n, k, v.clone(), *ver))
+            .collect()
+    }
+
+    /// Guarded commit: every guard must hold, then all puts land together.
+    fn commit(&mut self, guards: &[Guard], puts: &[Put]) -> Result<Vec<u64>, &'static str> {
+        for g in guards {
+            let found = self.get(&g.namespace, &g.key).map(|r| r.version);
+            let ok = match g.expected {
+                Expected::Absent => found.is_none(),
+                Expected::Version(v) => found == Some(v),
+            };
+            if !ok {
+                return Err("guard conflict");
+            }
+        }
+        Ok(puts
+            .iter()
+            .map(|p| {
+                self.put(&p.namespace, &p.key, p.value.clone());
+                self.seq
+            })
+            .collect())
+    }
+}
+
+// --------------------------------------------------------- scheduler model
+
+#[derive(Clone, Debug, PartialEq)]
+struct Req {
+    holder: &'static str,
+    pid: u64,
+    ctime: u64,
+}
+
+const AGENT_A: Req = Req {
+    holder: "agent-a",
+    pid: 4100,
+    ctime: 1_796_159_000,
+};
+const AGENT_B: Req = Req {
+    holder: "agent-b",
+    pid: 4200,
+    ctime: 1_796_159_100,
+};
+
+#[derive(Clone)]
+struct Ticket {
+    state: &'static str,
+    uses: Vec<(&'static str, f64)>,
+    opt: Option<Req>,
+    release: Option<(u64, u64)>,
+}
+
+#[derive(Clone)]
+struct Custody {
+    requester: Req,
+    handoff: (u64, u64, u64),
+    releases: BTreeMap<u64, (u64, u64, Option<&'static str>)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Released,
+    AlreadyReleased,
+    SettledWithJob,
+    RetainedUntilSettlement,
+    NoHandoff,
+}
+
+#[derive(Default)]
+struct Model {
+    bus: Bus,
+    tickets: BTreeMap<u64, Ticket>,
+    launches: BTreeMap<u64, (&'static str, Option<u64>, Option<u64>)>,
+    custody: BTreeMap<u64, Custody>,
+}
+
+fn vector_json(v: &[(&str, u64)]) -> String {
+    let body: Vec<String> = v.iter().map(|(k, n)| format!("\"{k}\":{n}")).collect();
+    format!("{{{}}}", body.join(","))
+}
+
+fn requester_json(r: &Req) -> String {
+    format!(
+        r#"{{"holder":"{}","pid":{},"ctime":{}}}"#,
+        r.holder, r.pid, r.ctime
+    )
+}
+
+fn agent_share(uses: &[(&str, f64)]) -> Vec<(&'static str, u64)> {
+    let agent = uses.iter().find(|(k, _)| *k == "agent").unwrap().1;
+    vec![("agent", (agent * U as f64) as u64)]
+}
+
+fn units(uses: &[(&str, f64)]) -> Vec<(String, u64)> {
+    let mut v: Vec<(String, u64)> = uses
+        .iter()
+        .map(|(k, a)| (k.to_string(), (a * U as f64) as u64))
+        .collect();
+    v.sort();
+    v
+}
+
+impl Model {
+    fn new(agents: u64) -> Self {
+        let mut m = Self::default();
+        m.set_capacity(1, agents);
+        m
+    }
+
+    fn set_capacity(&mut self, generation: u64, agents: u64) {
+        let value = format!(
+            r#"{{"schema":"lineup.capacity-cut.v1","generation":{generation},"valid_until":1796170000,"installed":{{"agent":{},"chrome:agent":{U},"cpu":{},"mem":{}}},"external":{{"agent":0,"chrome:agent":0,"cpu":0,"mem":0}},"ram_budget":32768,"reserve_after":30}}"#,
+            agents * U,
+            12 * U,
+            32 * U
+        );
+        self.bus.put(SCHED, "meta/ranked-capacity", value);
+    }
+
+    fn write_ticket(&mut self, id: u64) {
+        let t = &self.tickets[&id];
+        let uses: Vec<String> = t.uses.iter().map(|(k, a)| format!("\"{k}\":{a}")).collect();
+        let mut value = format!(
+            r#"{{"id":{id},"label":"fixture build","priority":0,"enqueued_at":{AT},"plan_reservation_id":null,"state":"{}","uses":{{{}}}"#,
+            t.state,
+            uses.join(",")
+        );
+        if let Some(r) = &t.opt {
+            value += &format!(
+                r#","requester_share":{{"requester":{},"share":{}}}"#,
+                requester_json(r),
+                vector_json(&agent_share(&t.uses))
+            );
+        }
+        if let Some((g, f)) = t.release {
+            value += &format!(
+                r#","requester_release":{{"grant_generation":{g},"fence_ctime":{f},"released":{}}}"#,
+                vector_json(&agent_share(&t.uses))
+            );
+        }
+        value.push('}');
+        self.bus.put(SCHED, &format!("ticket/{id}"), value);
+    }
+
+    fn write_launch(&mut self, id: u64) {
+        let (state, g, f) = self.launches[&id];
+        let opt = |v: Option<u64>| v.map_or("null".to_string(), |n| n.to_string());
+        let value = format!(
+            r#"{{"ticket_id":{id},"state":"{state}","lease_generation":{},"fence_ctime":{}}}"#,
+            opt(g),
+            opt(f)
+        );
+        self.bus.put(SCHED, &format!("launch/{id}"), value);
+    }
+
+    fn write_custody(&mut self, id: u64) {
+        let c = &self.custody[&id];
+        let t = &self.tickets[&id];
+        let share = vector_json(&agent_share(&t.uses));
+        let original: Vec<String> = units(&t.uses)
+            .iter()
+            .map(|(k, n)| format!("\"{k}\":{n}"))
+            .collect();
+        let releases: Vec<String> = c
+            .releases
+            .iter()
+            .map(|(g, (f, at, evidence))| {
+                let (cause, ev) = match evidence {
+                    None => ("requester", "null".to_string()),
+                    Some(d) => ("requester-loss", format!("\"{d}\"")),
+                };
+                format!(
+                    r#""{g}":{{"grant_generation":{g},"fence_ctime":{f},"released":{share},"cause":"{cause}","evidence_sha256":{ev},"released_at_s":{at}}}"#
+                )
+            })
+            .collect();
+        let (hg, hf, hat) = c.handoff;
+        let value = format!(
+            r#"{{"schema":"lineup.task-grant-custody.v1","ticket_id":{id},"requester":{},"original":{{{}}},"share":{share},"handoff":{{"grant_generation":{hg},"fence_ctime":{hf},"consumer":"continuation","consumer_ref":"resume/{id}","handed_off_at_s":{hat}}},"releases":{{{}}}}}"#,
+            requester_json(&c.requester),
+            original.join(","),
+            releases.join(",")
+        );
+        self.bus.put(SCHED, &format!("task-grant/{id}"), value);
+    }
+
+    fn dispatch(&mut self, id: u64, opt: Option<Req>, uses: &[(&'static str, f64)]) {
+        self.tickets.insert(
+            id,
+            Ticket {
+                state: "waiting",
+                uses: uses.to_vec(),
+                opt,
+                release: None,
+            },
+        );
+        self.launches.insert(id, ("not-started", None, None));
+        self.write_ticket(id);
+        self.write_launch(id);
+    }
+
+    /// A new grant charges the original vector again.
+    fn grant(&mut self, id: u64, generation: u64, fence: u64) {
+        let t = self.tickets.get_mut(&id).unwrap();
+        t.state = "running";
+        t.release = None;
+        self.launches
+            .insert(id, ("running", Some(generation), Some(fence)));
+        self.write_ticket(id);
+        self.write_launch(id);
+    }
+
+    fn current(&self, id: u64) -> (u64, u64) {
+        let (_, g, f) = self.launches[&id];
+        (g.unwrap(), f.unwrap())
+    }
+
+    /// Written once per job; a repeat returns the recorded handoff.
+    fn hand_off(&mut self, id: u64, at: u64) -> bool {
+        if self.custody.contains_key(&id) {
+            return false;
+        }
+        assert_eq!(self.tickets[&id].state, "running");
+        let (g, f) = self.current(id);
+        let requester = self.tickets[&id].opt.clone().unwrap();
+        self.custody.insert(
+            id,
+            Custody {
+                requester,
+                handoff: (g, f, at),
+                releases: BTreeMap::new(),
+            },
+        );
+        self.write_custody(id);
+        true
+    }
+
+    /// Requester release (`evidence` None) or loss recovery (`Some`).
+    fn release(&mut self, id: u64, at: u64, evidence: Option<&'static str>) -> Outcome {
+        let t = &self.tickets[&id];
+        if TERMINAL.contains(&t.state) {
+            return Outcome::SettledWithJob;
+        }
+        let Some(c) = self.custody.get(&id) else {
+            return if evidence.is_some() {
+                Outcome::RetainedUntilSettlement
+            } else {
+                Outcome::NoHandoff
+            };
+        };
+        let (g, f) = self.current(id);
+        if c.releases.contains_key(&g) {
+            return Outcome::AlreadyReleased;
+        }
+        self.custody
+            .get_mut(&id)
+            .unwrap()
+            .releases
+            .insert(g, (f, at, evidence));
+        self.tickets.get_mut(&id).unwrap().release = Some((g, f));
+        self.write_ticket(id);
+        self.write_custody(id);
+        Outcome::Released
+    }
+
+    fn settle(&mut self, id: u64, state: &'static str) {
+        self.tickets.get_mut(&id).unwrap().state = state;
+        self.launches.get_mut(&id).unwrap().0 = state;
+        self.write_ticket(id);
+        self.write_launch(id);
+    }
+
+    fn acquire(&self, at: f64) -> GrantAcquisition {
+        let all = self.bus.scan(SCHED);
+        GrantAcquisition {
+            at,
+            read_seq: self.bus.seq,
+            capacity: all
+                .iter()
+                .find(|r| r.key == "meta/ranked-capacity")
+                .cloned(),
+            rows: all
+                .into_iter()
+                .filter(|r| r.key != "meta/ranked-capacity")
+                .collect(),
+        }
+    }
+
+    fn snapshot(&self, at: f64) -> GrantSnapshot {
+        let snap = account(&binding(), &self.acquire(at)).unwrap();
+        check_invariants(&snap.accounting);
+        assert_eq!(snap, account(&binding(), &self.acquire(at)).unwrap());
+        snap
+    }
+
+    /// One host pass: account, plan, commit when needed, confirm.
+    fn publish(&mut self, at: f64) -> (GrantTransition, GrantReceipt) {
+        let snap = self.snapshot(at);
+        let prior = self.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY);
+        let p = plan(&binding(), &snap, prior.as_ref()).unwrap();
+        assert_eq!(p, plan(&binding(), &snap, prior.as_ref()).unwrap());
+        let committed = if p.is_current() {
+            assert!(p.transaction(None).is_none());
+            Vec::new()
+        } else {
+            self.bus.commit(&p.guards, &p.puts).unwrap()
+        };
+        let readback = vec![self.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap()];
+        let receipt = confirm(&p, &committed, &readback).unwrap();
+        assert_eq!(
+            GrantReceipt::parse(&readback[0].value).unwrap(),
+            receipt,
+            "resident receipt round-trips"
+        );
+        (p.transition, receipt)
+    }
+}
+
+fn running(phase: Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Plain | Phase::Foreground | Phase::HandedOff | Phase::Released
+    )
+}
+
+fn agent(v: &Vector) -> u64 {
+    v.get("agent").copied().unwrap_or_default()
+}
+
+/// The accounting identities every snapshot must satisfy.
+fn check_invariants(a: &Accounting) {
+    let s = &a.agents;
+    let run: Vec<&Job> = a.jobs.iter().filter(|j| running(j.phase)).collect();
+    let original_agent: u64 = run.iter().map(|j| agent(&j.original)).sum();
+    assert_eq!(
+        (s.occupied_agent_slots + s.released) * U,
+        original_agent,
+        "every running agent unit is either occupied or released, once"
+    );
+    assert_eq!(
+        s.free,
+        s.configured as i64 - s.external as i64 - s.occupied_agent_slots as i64
+    );
+    let mut measured = a.external.clone();
+    for j in &run {
+        for (k, n) in &j.charged {
+            *measured.entry(k.clone()).or_default() += n;
+        }
+    }
+    measured.retain(|_, n| *n > 0);
+    assert_eq!(measured, a.measured);
+    let released: Vec<&&Job> = run.iter().filter(|j| j.phase == Phase::Released).collect();
+    assert_eq!(a.retained_compute_grants, released.len() as u64);
+    assert!(s.sleeping_handed_off_agents <= a.retained_compute_grants);
+    for j in &a.jobs {
+        match j.phase {
+            Phase::Released => {
+                let r = j.release.as_ref().unwrap();
+                assert_eq!((Some(r.generation), Some(r.fence)), (j.generation, j.fence));
+                assert_eq!(agent(&j.charged), 0, "a released share is not charged");
+                assert!(!j.charged.is_empty(), "the payload keeps its compute grant");
+                assert_eq!(agent(&j.released), agent(&j.original));
+            }
+            Phase::Plain | Phase::Foreground | Phase::HandedOff => {
+                assert_eq!(j.charged, j.original);
+                assert!(j.released.is_empty() && j.release.is_none());
+            }
+            Phase::Waiting | Phase::Settled => {
+                assert!(j.charged.is_empty() && j.released.is_empty());
+            }
+        }
+        // At most one release per grant generation.
+        assert!(j.releases <= j.generation.unwrap_or(0));
+    }
+}
+
+fn build_uses() -> [(&'static str, f64); 3] {
+    [("agent", 1.0), ("cpu", 4.0), ("mem", 2.0)]
+}
+
+const BUILD: u64 = 7;
+const SECOND: u64 = 8;
+
+// --------------------------------------------------------------- lifecycle
+
+#[test]
+fn handoff_release_admits_second_agent_while_payload_keeps_compute() {
+    let mut m = Model::new(1);
+    m.dispatch(BUILD, Some(AGENT_A), &build_uses());
+    m.grant(BUILD, 1, 11);
+    let (t, r) = m.publish(AT);
+    assert_eq!(t, GrantTransition::Initial);
+    let a = &r.accounting;
+    assert_eq!(a.job(BUILD).unwrap().phase, Phase::Foreground);
+    assert_eq!(a.agents.occupied_agent_slots, 1);
+    assert_eq!(a.agents.free, 0);
+    assert_eq!(a.agents.sleeping_handed_off_agents, 0);
+    assert_eq!(a.retained_compute_grants, 0);
+    let compute_before = a.measured.clone();
+
+    // The one agent unit is occupied: a second agent cannot be admitted.
+    m.dispatch(SECOND, Some(AGENT_B), &[("agent", 1.0), ("mem", 1.0)]);
+    assert_eq!(m.snapshot(AT + 1.0).accounting.agents.free, 0);
+
+    assert!(m.hand_off(BUILD, 1_796_160_010));
+    let (_, r) = m.publish(AT + 10.0);
+    assert_eq!(r.accounting.job(BUILD).unwrap().phase, Phase::HandedOff);
+    assert_eq!(r.accounting.agents.occupied_agent_slots, 1);
+    assert_eq!(
+        r.changes,
+        vec![
+            Change {
+                job: BUILD,
+                from: Some((Phase::Foreground, Some(1))),
+                to: Some((Phase::HandedOff, Some(1))),
+            },
+            Change {
+                job: SECOND,
+                from: None,
+                to: Some((Phase::Waiting, None)),
+            },
+        ]
+    );
+
+    assert_eq!(m.release(BUILD, 1_796_160_020, None), Outcome::Released);
+    let (t, r) = m.publish(AT + 20.0);
+    assert!(matches!(t, GrantTransition::Advance { .. }));
+    let a = &r.accounting;
+    let build = a.job(BUILD).unwrap();
+    assert_eq!(build.phase, Phase::Released);
+    assert_eq!(
+        build.release,
+        Some(Release {
+            generation: 1,
+            fence: 11,
+            at_s: 1_796_160_020,
+            cause: Cause::Requester,
+        })
+    );
+    assert_eq!(build.handoff.as_ref().unwrap().at_s, 1_796_160_010);
+    assert_eq!(a.agents.occupied_agent_slots, 0);
+    assert_eq!(a.agents.released, 1);
+    assert_eq!(a.agents.free, 1);
+    assert_eq!(a.agents.sleeping_handed_off_agents, 1);
+    assert_eq!(a.retained_compute_grants, 1);
+    assert_eq!(
+        a.retained_compute,
+        Vector::from([("cpu".into(), 4 * U), ("mem".into(), 2 * U)])
+    );
+    // Release changes measured agent occupancy only, never compute.
+    let mut expected = compute_before.clone();
+    expected.remove("agent");
+    assert_eq!(a.measured, expected);
+    assert_eq!(a.original_demand.get("agent"), Some(&U));
+    assert_eq!(
+        r.changes,
+        vec![Change {
+            job: BUILD,
+            from: Some((Phase::HandedOff, Some(1))),
+            to: Some((Phase::Released, Some(1))),
+        }]
+    );
+
+    // The freed unit admits the second agent while the build keeps its grant.
+    m.grant(SECOND, 1, 21);
+    let (_, r) = m.publish(AT + 30.0);
+    let a = &r.accounting;
+    assert_eq!(a.job(SECOND).unwrap().phase, Phase::Foreground);
+    assert_eq!(a.job(BUILD).unwrap().phase, Phase::Released);
+    assert_eq!(a.agents.occupied_agent_slots, 1);
+    assert_eq!(a.agents.free, 0);
+    assert!(a.oversubscribed.is_empty());
+    assert_eq!(a.retained_compute_grants, 1);
+    assert_eq!(a.measured.get("cpu"), Some(&(4 * U)));
+
+    // Settlement frees the payload; nothing lingers.
+    m.settle(BUILD, "done");
+    let (_, r) = m.publish(AT + 40.0);
+    let a = &r.accounting;
+    assert_eq!(a.job(BUILD).unwrap().phase, Phase::Settled);
+    assert_eq!(a.retained_compute_grants, 0);
+    assert_eq!(a.agents.sleeping_handed_off_agents, 0);
+    assert_eq!(a.agents.released, 0);
+    assert_eq!(a.measured.get("cpu"), None);
+    assert_eq!(
+        m.release(BUILD, 1_796_160_050, None),
+        Outcome::SettledWithJob
+    );
+}
+
+#[test]
+fn requester_crash_before_handoff_retains_share_until_settlement() {
+    let mut m = Model::new(1);
+    m.dispatch(BUILD, Some(AGENT_A), &build_uses());
+    m.grant(BUILD, 1, 11);
+    let (_, first) = m.publish(AT);
+    // The requester dies before any handoff. Loss recovery cannot release.
+    let seq = m.bus.seq;
+    for i in 0..3 {
+        assert_eq!(
+            m.release(BUILD, 1_796_160_010 + i, Some(EVIDENCE)),
+            Outcome::RetainedUntilSettlement
+        );
+        assert_eq!(m.bus.seq, seq, "a refused recovery writes nothing");
+        let (t, r) = m.publish(AT + 10.0 + i as f64);
+        assert!(matches!(t, GrantTransition::Current { .. }));
+        assert_eq!(r, first, "replays converge on the same receipt");
+    }
+    let a = &first.accounting;
+    assert_eq!(a.job(BUILD).unwrap().phase, Phase::Foreground);
+    assert_eq!(a.agents.occupied_agent_slots, 1);
+    assert_eq!(a.agents.sleeping_handed_off_agents, 0);
+    assert_eq!(a.job(BUILD).unwrap().releases, 0);
+
+    m.settle(BUILD, "failed");
+    let (_, r) = m.publish(AT + 20.0);
+    let a = &r.accounting;
+    assert_eq!(a.job(BUILD).unwrap().phase, Phase::Settled);
+    assert_eq!(a.agents.occupied_agent_slots, 0);
+    assert_eq!(a.agents.released, 0);
+    assert_eq!(a.agents.free, 1);
+    assert_eq!(a.job(BUILD).unwrap().releases, 0, "no release ever existed");
+    assert_eq!(
+        m.release(BUILD, 1_796_160_030, Some(EVIDENCE)),
+        Outcome::SettledWithJob
+    );
+    let version = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap().version;
+    assert_eq!(m.publish(AT + 30.0).0, GrantTransition::Current { version });
+}
+
+#[test]
+fn requester_crash_after_handoff_releases_once_on_loss_evidence() {
+    let mut m = Model::new(1);
+    m.dispatch(BUILD, Some(AGENT_A), &build_uses());
+    m.grant(BUILD, 1, 11);
+    m.hand_off(BUILD, 1_796_160_005);
+    m.publish(AT);
+    // The requester dies after the handoff, before releasing.
+    assert_eq!(
+        m.release(BUILD, 1_796_160_010, Some(EVIDENCE)),
+        Outcome::Released
+    );
+    let (_, released) = m.publish(AT + 10.0);
+    let job = released.accounting.job(BUILD).unwrap().clone();
+    assert_eq!(job.phase, Phase::Released);
+    assert_eq!(
+        job.release.as_ref().unwrap().cause,
+        Cause::RequesterLoss {
+            evidence_sha256: EVIDENCE.into()
+        }
+    );
+    assert_eq!(released.accounting.agents.sleeping_handed_off_agents, 1);
+    let seq = m.bus.seq;
+    // Repeated recovery and a late requester release change nothing.
+    for (i, evidence) in [Some(EVIDENCE), None, Some(EVIDENCE)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            m.release(BUILD, 1_796_160_020 + i as u64, evidence),
+            Outcome::AlreadyReleased
+        );
+        assert_eq!(m.bus.seq, seq);
+        let (t, r) = m.publish(AT + 20.0 + i as f64);
+        assert!(matches!(t, GrantTransition::Current { .. }));
+        assert_eq!(r, released);
+    }
+    assert_eq!(job.releases, 1);
+}
+
+#[test]
+fn requester_crash_after_release_and_host_restart_between_commit_and_confirm() {
+    let mut m = Model::new(1);
+    m.dispatch(BUILD, Some(AGENT_A), &build_uses());
+    m.grant(BUILD, 1, 11);
+    m.hand_off(BUILD, 1_796_160_005);
+    m.publish(AT);
+    assert_eq!(m.release(BUILD, 1_796_160_010, None), Outcome::Released);
+    // The host commits the next receipt and dies before confirming it.
+    let snap = m.snapshot(AT + 10.0);
+    let prior = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY);
+    let p = plan(&binding(), &snap, prior.as_ref()).unwrap();
+    m.bus.commit(&p.guards, &p.puts).unwrap();
+    // The requester then dies too; recovery finds the release already filed.
+    assert_eq!(
+        m.release(BUILD, 1_796_160_015, Some(EVIDENCE)),
+        Outcome::AlreadyReleased
+    );
+    // The restarted host replays the same pass and a later one: both current.
+    let restarted = plan(
+        &binding(),
+        &snap,
+        m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).as_ref(),
+    );
+    assert!(restarted.unwrap().is_current());
+    let (t, r) = m.publish(AT + 15.0);
+    assert!(matches!(t, GrantTransition::Current { .. }));
+    assert_eq!(r, p.receipt);
+    // The stale uncommitted plan can no longer commit.
+    assert_eq!(m.bus.commit(&p.guards, &p.puts), Err("guard conflict"));
+}
+
+#[test]
+fn regrant_charges_original_again_and_releases_once_per_generation() {
+    let mut m = Model::new(1);
+    m.dispatch(BUILD, Some(AGENT_A), &build_uses());
+    m.grant(BUILD, 1, 11);
+    m.hand_off(BUILD, 1_796_160_005);
+    m.release(BUILD, 1_796_160_010, None);
+    m.publish(AT);
+    // A verified yield and a new grant: the original vector is charged again.
+    m.grant(BUILD, 2, 12);
+    let (_, r) = m.publish(AT + 10.0);
+    let job = r.accounting.job(BUILD).unwrap();
+    assert_eq!(job.phase, Phase::HandedOff);
+    assert_eq!(job.charged, job.original);
+    assert_eq!(job.original.get("cpu"), Some(&(4 * U)));
+    assert_eq!(r.accounting.agents.occupied_agent_slots, 1);
+    assert_eq!(r.accounting.agents.sleeping_handed_off_agents, 0);
+    assert_eq!(
+        r.changes,
+        vec![Change {
+            job: BUILD,
+            from: Some((Phase::Released, Some(1))),
+            to: Some((Phase::HandedOff, Some(2))),
+        }]
+    );
+    assert!(!m.hand_off(BUILD, 1_796_160_020), "one handoff per job");
+    assert_eq!(m.release(BUILD, 1_796_160_030, None), Outcome::Released);
+    assert_eq!(
+        m.release(BUILD, 1_796_160_031, None),
+        Outcome::AlreadyReleased
+    );
+    let (_, r) = m.publish(AT + 30.0);
+    let job = r.accounting.job(BUILD).unwrap();
+    assert_eq!(job.phase, Phase::Released);
+    assert_eq!(job.release.as_ref().unwrap().generation, 2);
+    assert_eq!(job.releases, 2);
+    assert_eq!(
+        r.accounting.agents.released, 1,
+        "only the current grant counts"
+    );
+}
+
+#[test]
+fn configured_capacity_change_leaves_measured_occupancy() {
+    let mut m = Model::new(2);
+    m.dispatch(BUILD, Some(AGENT_A), &build_uses());
+    m.grant(BUILD, 1, 11);
+    m.dispatch(SECOND, None, &[("agent", 1.0), ("mem", 1.0)]);
+    m.grant(SECOND, 1, 21);
+    let (_, before) = m.publish(AT);
+    m.set_capacity(2, 1);
+    let (_, after) = m.publish(AT + 10.0);
+    let (b, a) = (&before.accounting, &after.accounting);
+    assert_eq!(a.capacity_generation, 2);
+    assert_eq!(a.measured, b.measured);
+    assert_eq!(a.agents.occupied_agent_slots, b.agents.occupied_agent_slots);
+    assert_eq!(a.agents.configured, 1);
+    assert_eq!(a.agents.free, -1);
+    assert_eq!(a.oversubscribed, vec!["agent".to_string()]);
+    assert!(after.changes.is_empty(), "no job changed phase");
+    // Releasing the requester share removes the oversubscription.
+    m.hand_off(BUILD, 1_796_160_020);
+    m.release(BUILD, 1_796_160_021, None);
+    let (_, r) = m.publish(AT + 20.0);
+    assert!(r.accounting.oversubscribed.is_empty());
+    assert_eq!(r.accounting.agents.free, 0);
+}
+
+#[test]
+fn sleeping_agents_are_distinct_requesters_with_no_charged_share() {
+    let mut m = Model::new(4);
+    for (id, fence) in [(BUILD, 11), (SECOND, 21)] {
+        m.dispatch(id, Some(AGENT_A), &build_uses());
+        m.grant(id, 1, fence);
+        m.hand_off(id, 1_796_160_005);
+        m.release(id, 1_796_160_010, None);
+    }
+    let a = m.snapshot(AT).accounting;
+    assert_eq!(a.retained_compute_grants, 2);
+    assert_eq!(a.agents.released, 2);
+    assert_eq!(a.agents.sleeping_handed_off_agents, 1);
+    // The requester wakes and dispatches again in the foreground.
+    m.dispatch(9, Some(AGENT_A), &build_uses());
+    m.grant(9, 1, 31);
+    let a = m.snapshot(AT + 1.0).accounting;
+    assert_eq!(a.agents.sleeping_handed_off_agents, 0);
+    assert_eq!(a.retained_compute_grants, 2);
+    assert_eq!(a.agents.occupied_agent_slots, 1);
+}
+
+/// Every crash point, followed by repeated recovery, settlement and further
+/// recovery, keeps the identities, releases at most once and leaks nothing.
+#[test]
+fn every_crash_point_is_idempotent_and_leaks_nothing() {
+    for crash in 0..4 {
+        for retries in 1..4u64 {
+            let mut m = Model::new(1);
+            m.dispatch(BUILD, Some(AGENT_A), &build_uses());
+            m.grant(BUILD, 1, 11);
+            if crash >= 1 {
+                m.hand_off(BUILD, 1_796_160_005);
+            }
+            if crash >= 2 {
+                assert_eq!(m.release(BUILD, 1_796_160_006, None), Outcome::Released);
+            }
+            if crash >= 3 {
+                m.settle(BUILD, "done");
+            }
+            let mut at = AT;
+            let (_, mut last) = m.publish(at);
+            let mut released = 0;
+            for i in 0..retries {
+                at += 1.0;
+                let outcome = m.release(BUILD, 1_796_160_100 + i, Some(EVIDENCE));
+                let expected = match (crash, i) {
+                    (0, _) => Outcome::RetainedUntilSettlement,
+                    (1, 0) => Outcome::Released,
+                    (3, _) => Outcome::SettledWithJob,
+                    _ => Outcome::AlreadyReleased,
+                };
+                assert_eq!(outcome, expected, "crash {crash} retry {i}");
+                released += u64::from(outcome == Outcome::Released);
+                let (t, r) = m.publish(at);
+                if outcome != Outcome::Released {
+                    assert!(matches!(t, GrantTransition::Current { .. }));
+                    assert_eq!(r, last);
+                }
+                last = r;
+            }
+            assert!(released <= 1);
+            let job = last.accounting.job(BUILD).unwrap();
+            let expected_phase = match crash {
+                0 => Phase::Foreground,
+                1 | 2 => Phase::Released,
+                _ => Phase::Settled,
+            };
+            assert_eq!(job.phase, expected_phase, "crash {crash}");
+            assert_eq!(job.releases, u64::from(crash >= 1), "one release at most");
+            m.settle(BUILD, "done");
+            assert_eq!(
+                m.release(BUILD, 1_796_160_200, Some(EVIDENCE)),
+                Outcome::SettledWithJob
+            );
+            let (_, end) = m.publish(at + 10.0);
+            let a = &end.accounting;
+            assert_eq!(a.agents.occupied_agent_slots, 0, "no ghost slot");
+            assert_eq!(a.agents.released, 0);
+            assert_eq!(a.agents.sleeping_handed_off_agents, 0);
+            assert_eq!(a.retained_compute_grants, 0, "no ghost grant");
+            assert!(a.measured.is_empty(), "nothing stays charged");
+            assert_eq!(a.agents.free, 1);
+        }
+    }
+}
+
+// ------------------------------------------------------------ refusals
+
+fn set(m: &mut Model, key: &str, value: &str) {
+    m.bus.put(SCHED, key, value.to_string());
+}
+
+fn released_model() -> Model {
+    let mut m = Model::new(1);
+    m.dispatch(BUILD, Some(AGENT_A), &build_uses());
+    m.grant(BUILD, 1, 11);
+    m.hand_off(BUILD, 1_796_160_005);
+    m.release(BUILD, 1_796_160_010, None);
+    m
+}
+
+fn refuse(m: &Model) -> GrantError {
+    account(&binding(), &m.acquire(AT)).unwrap_err()
+}
+
+fn custody_text(m: &Model) -> String {
+    String::from_utf8(m.bus.get(SCHED, "task-grant/7").unwrap().value).unwrap()
+}
+
+fn ticket_text(m: &Model) -> String {
+    String::from_utf8(m.bus.get(SCHED, "ticket/7").unwrap().value).unwrap()
+}
+
+#[test]
+fn ghost_and_split_releases_refuse() {
+    // The ticket uncharges a share no custody release covers.
+    let mut m = Model::new(1);
+    m.dispatch(BUILD, Some(AGENT_A), &build_uses());
+    m.grant(BUILD, 1, 11);
+    m.hand_off(BUILD, 1_796_160_005);
+    m.tickets.get_mut(&BUILD).unwrap().release = Some((1, 11));
+    m.write_ticket(BUILD);
+    assert_eq!(refuse(&m), GrantError::GhostRelease { job: BUILD });
+    // ... or with no custody row at all.
+    m.custody.clear();
+    m.bus.kv.remove(&(SCHED.into(), "task-grant/7".into()));
+    assert_eq!(refuse(&m), GrantError::GhostRelease { job: BUILD });
+
+    // Custody released the current grant but the ticket still charges it.
+    let mut m = released_model();
+    m.tickets.get_mut(&BUILD).unwrap().release = None;
+    m.write_ticket(BUILD);
+    assert_eq!(refuse(&m), GrantError::SplitRelease { job: BUILD });
+
+    // A ticket still carrying the previous generation's release.
+    let mut m = released_model();
+    m.launches.insert(BUILD, ("running", Some(2), Some(12)));
+    m.write_launch(BUILD);
+    assert_eq!(refuse(&m), GrantError::GhostRelease { job: BUILD });
+
+    // A release on a ticket that never opted in.
+    let mut m = Model::new(1);
+    m.dispatch(BUILD, None, &build_uses());
+    m.grant(BUILD, 1, 11);
+    let text = ticket_text(&m).replace(
+        r#","state""#,
+        r#","requester_release":{"grant_generation":1,"fence_ctime":11,"released":{"agent":1024}},"state""#,
+    );
+    set(&mut m, "ticket/7", &text);
+    assert_eq!(refuse(&m), GrantError::GhostRelease { job: BUILD });
+}
+
+#[test]
+fn duplicate_misfiled_or_misfenced_releases_refuse() {
+    let m = released_model();
+    let text = custody_text(&m);
+    let entry_start = text.find(r#""1":{"#).unwrap();
+    let entry_end = text[entry_start..].find('}').unwrap() + entry_start;
+    // `released` is an inner object; take through its closing braces.
+    let entry_end = text[entry_end + 1..].find('}').unwrap() + entry_end + 2;
+    let entry = &text[entry_start..entry_end];
+
+    let mut d = released_model();
+    let doubled = text.replace(entry, &format!("{entry},{entry}"));
+    set(&mut d, "task-grant/7", &doubled);
+    assert!(matches!(
+        refuse(&d),
+        GrantError::Malformed {
+            reason: "object repeats a key",
+            ..
+        }
+    ));
+
+    let mut d = released_model();
+    set(
+        &mut d,
+        "task-grant/7",
+        &text.replace(r#""1":{"#, r#""2":{"#),
+    );
+    assert!(matches!(refuse(&d), GrantError::FenceMismatch { .. }));
+
+    let mut d = released_model();
+    let wrong_fence = text.replacen(
+        r#""fence_ctime":11,"released""#,
+        r#""fence_ctime":99,"released""#,
+        1,
+    );
+    assert_ne!(wrong_fence, text);
+    set(&mut d, "task-grant/7", &wrong_fence);
+    assert!(matches!(refuse(&d), GrantError::FenceMismatch { .. }));
+
+    // A release ahead of the current grant.
+    let mut d = released_model();
+    let ahead = text.replace(
+        &format!("{{{entry}}}"),
+        &format!(
+            "{{{entry},{}}}",
+            entry
+                .replace(r#""1":{"#, r#""3":{"#)
+                .replace(r#""grant_generation":1"#, r#""grant_generation":3"#)
+        ),
+    );
+    assert_ne!(ahead, text);
+    set(&mut d, "task-grant/7", &ahead);
+    assert!(matches!(refuse(&d), GrantError::FenceMismatch { .. }));
+
+    // A released vector other than the opted-in share.
+    let mut d = released_model();
+    set(
+        &mut d,
+        "task-grant/7",
+        &text.replace(
+            r#""released":{"agent":1024}"#,
+            r#""released":{"agent":1024,"cpu":1024}"#,
+        ),
+    );
+    assert_eq!(refuse(&d), GrantError::ShareMismatch { job: BUILD });
+
+    // A handoff fenced to another attempt of the current generation.
+    let mut d = released_model();
+    set(
+        &mut d,
+        "task-grant/7",
+        &text.replace(
+            r#""handoff":{"grant_generation":1,"fence_ctime":11"#,
+            r#""handoff":{"grant_generation":1,"fence_ctime":10"#,
+        ),
+    );
+    assert!(matches!(refuse(&d), GrantError::FenceMismatch { .. }));
+}
+
+#[test]
+fn custody_that_disagrees_with_its_ticket_refuses() {
+    let m = released_model();
+    let text = custody_text(&m);
+
+    let mut d = released_model();
+    set(
+        &mut d,
+        "task-grant/7",
+        &text.replace(r#""cpu":4096"#, r#""cpu":8192"#),
+    );
+    assert_eq!(refuse(&d), GrantError::OriginalChanged { job: BUILD });
+
+    let mut d = released_model();
+    set(
+        &mut d,
+        "task-grant/7",
+        &text.replace(r#""pid":4100"#, r#""pid":4101"#),
+    );
+    assert_eq!(refuse(&d), GrantError::RequesterMismatch { job: BUILD });
+
+    let mut d = released_model();
+    set(
+        &mut d,
+        "task-grant/7",
+        &text.replace("lineup.task-grant-custody.v1", "other.custody.v1"),
+    );
+    assert!(matches!(refuse(&d), GrantError::SchemaMismatch { .. }));
+
+    let mut d = released_model();
+    set(
+        &mut d,
+        "task-grant/7",
+        &text.replace(r#""ticket_id":7"#, r#""ticket_id":8"#),
+    );
+    assert!(matches!(refuse(&d), GrantError::KeyMismatch { .. }));
+
+    // Custody whose ticket was not read is an unaccounted grant.
+    let mut d = released_model();
+    d.bus.kv.remove(&(SCHED.into(), "ticket/7".into()));
+    assert_eq!(refuse(&d), GrantError::GhostCustody { job: BUILD });
+
+    // Custody on a ticket that never opted in.
+    let mut d = released_model();
+    d.tickets.get_mut(&BUILD).unwrap().opt = None;
+    d.tickets.get_mut(&BUILD).unwrap().release = None;
+    d.write_ticket(BUILD);
+    assert_eq!(refuse(&d), GrantError::NotOptedIn { job: BUILD });
+}
+
+#[test]
+fn malformed_reads_refuse() {
+    let mut d = released_model();
+    d.bus.kv.remove(&(SCHED.into(), "launch/7".into()));
+    assert_eq!(refuse(&d), GrantError::LaunchAbsent { job: BUILD });
+
+    let mut d = Model::new(1);
+    d.dispatch(BUILD, Some(AGENT_A), &build_uses());
+    d.tickets.get_mut(&BUILD).unwrap().state = "running";
+    d.write_ticket(BUILD);
+    assert_eq!(refuse(&d), GrantError::Unfenced { job: BUILD });
+
+    let mut d = released_model();
+    let planned = ticket_text(&d).replace(
+        r#""plan_reservation_id":null"#,
+        r#""plan_reservation_id":"plan-1""#,
+    );
+    set(&mut d, "ticket/7", &planned);
+    assert_eq!(refuse(&d), GrantError::PlannedRelease { job: BUILD });
+
+    let d = released_model();
+    let mut acq = d.acquire(AT);
+    acq.capacity = None;
+    assert_eq!(
+        account(&binding(), &acq).unwrap_err(),
+        GrantError::CapacityAbsent
+    );
+    let mut acq = d.acquire(AT);
+    acq.rows.push(acq.rows[0].clone());
+    assert!(matches!(
+        account(&binding(), &acq).unwrap_err(),
+        GrantError::DuplicateRecord { .. }
+    ));
+    let mut acq = d.acquire(AT);
+    acq.rows[0].version = 0;
+    assert!(matches!(
+        account(&binding(), &acq).unwrap_err(),
+        GrantError::ZeroVersion { .. }
+    ));
+    let mut acq = d.acquire(AT);
+    acq.rows.push(Record::new(SCHED, "native/7", "{}", 3));
+    assert!(matches!(
+        account(&binding(), &acq).unwrap_err(),
+        GrantError::Foreign { .. }
+    ));
+    let mut acq = d.acquire(AT);
+    acq.rows.push(Record::new("other-ns", "ticket/9", "{}", 3));
+    assert!(matches!(
+        account(&binding(), &acq).unwrap_err(),
+        GrantError::Foreign { .. }
+    ));
+    let mut acq = d.acquire(AT);
+    acq.rows[0].key = "launch/07".into();
+    assert!(matches!(
+        account(&binding(), &acq).unwrap_err(),
+        GrantError::KeyMismatch { .. }
+    ));
+    let mut acq = d.acquire(AT);
+    acq.read_seq = 0;
+    assert_eq!(
+        account(&binding(), &acq).unwrap_err(),
+        GrantError::InvalidReadSequence
+    );
+    let mut acq = d.acquire(AT);
+    acq.at = f64::NAN;
+    assert_eq!(
+        account(&binding(), &acq).unwrap_err(),
+        GrantError::InvalidClock
+    );
+
+    // An inexact or fractional agent demand never binds.
+    let mut d = Model::new(1);
+    d.dispatch(BUILD, None, &[("agent", 0.5), ("cpu", 1.0)]);
+    assert!(matches!(refuse(&d), GrantError::Malformed { .. }));
+    // A share that leaves the payload no compute is not a submit-and-sleep job.
+    let mut d = Model::new(1);
+    d.dispatch(BUILD, Some(AGENT_A), &[("agent", 1.0)]);
+    assert!(matches!(refuse(&d), GrantError::Malformed { .. }));
+}
+
+#[test]
+fn binding_and_contract_validation() {
+    assert!(GrantBinding::new(SCHED, SCHED, OWNER, contract()).is_err());
+    assert!(GrantBinding::new(SCHED, RECEIPTS, "", contract()).is_err());
+    assert!(GrantBinding::new("", RECEIPTS, OWNER, contract()).is_err());
+    let mut c = contract();
+    c.launch_prefix = "ticket/launch/".into();
+    assert!(GrantBinding::new(SCHED, RECEIPTS, OWNER, c).is_err());
+    let mut c = contract();
+    c.custody_prefix = "task-grant".into();
+    assert!(GrantBinding::new(SCHED, RECEIPTS, OWNER, c).is_err());
+    let mut c = contract();
+    c.capacity_key = "ticket/capacity".into();
+    assert!(GrantBinding::new(SCHED, RECEIPTS, OWNER, c).is_err());
+    let mut c = contract();
+    c.terminal_states.push("running".into());
+    assert!(GrantBinding::new(SCHED, RECEIPTS, OWNER, c).is_err());
+}
+
+// ------------------------------------------------------------- receipts
+
+#[test]
+fn receipt_transitions_refuse_foreign_stale_and_tampered_records() {
+    let mut m = released_model();
+    m.publish(AT);
+    let resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    m.grant(BUILD, 2, 12);
+    let snap = m.snapshot(AT - 5.0);
+    assert!(matches!(
+        plan(&binding(), &snap, Some(&resident)).unwrap_err(),
+        GrantError::StaleOrRepeated { .. }
+    ));
+    let snap = m.snapshot(AT + 5.0);
+
+    let other = GrantBinding::new(SCHED, RECEIPTS, "another-owner", contract()).unwrap();
+    assert_eq!(
+        plan(&other, &snap, Some(&resident)).unwrap_err(),
+        GrantError::ForeignOwner(OWNER.into())
+    );
+    let mut wrong = resident.clone();
+    wrong.key = "stage/receipt".into();
+    assert!(matches!(
+        plan(&binding(), &snap, Some(&wrong)).unwrap_err(),
+        GrantError::ForeignRecord { .. }
+    ));
+    let mut zero = resident.clone();
+    zero.version = 0;
+    assert!(matches!(
+        plan(&binding(), &snap, Some(&zero)).unwrap_err(),
+        GrantError::ZeroVersion { .. }
+    ));
+    let text = String::from_utf8(resident.value.clone()).unwrap();
+    let mut tampered = resident.clone();
+    tampered.value = text
+        .replacen(
+            r#""occupied_agent_slots":0"#,
+            r#""occupied_agent_slots":1"#,
+            1,
+        )
+        .into_bytes();
+    assert_ne!(tampered.value, resident.value);
+    assert_eq!(
+        plan(&binding(), &snap, Some(&tampered)).unwrap_err(),
+        GrantError::DigestMismatch
+    );
+    let mut spaced = resident.clone();
+    spaced.value = text.replacen(r#""owner":"#, r#""owner": "#, 1).into_bytes();
+    assert!(matches!(
+        plan(&binding(), &snap, Some(&spaced)).unwrap_err(),
+        GrantError::MalformedReceipt(_)
+    ));
+    let mut other_protocol = resident.clone();
+    other_protocol.value = text
+        .replace(GRANTS_PROTOCOL, "native-slots-stage/v1")
+        .into_bytes();
+    assert_eq!(
+        plan(&binding(), &snap, Some(&other_protocol)).unwrap_err(),
+        GrantError::ProtocolMismatch
+    );
+
+    let p = plan(&binding(), &snap, Some(&resident)).unwrap();
+    assert_eq!(
+        p.transition,
+        GrantTransition::Advance {
+            from: AT,
+            version: resident.version
+        }
+    );
+    assert_eq!(p.receipt.previous, Some(resident.version));
+    assert_eq!(p.guards[0].expected, Expected::Version(resident.version));
+}
+
+#[test]
+fn concurrent_publishers_converge_and_confirm_checks_readback() {
+    let mut m = released_model();
+    let snap = m.snapshot(AT);
+    let a = plan(&binding(), &snap, None).unwrap();
+    let b = plan(&binding(), &snap, None).unwrap();
+    assert_eq!(a, b, "identical inputs plan identical bytes");
+    let tx = a.transaction(None).unwrap();
+    assert!(
+        tx.starts_with(r#"{"ack":"Flush","guards":[{"namespace":"fixture-slot-receipts","key":["#)
+    );
+    assert!(tx.contains(r#""expected":"Absent""#));
+    let committed = m.bus.commit(&a.guards, &a.puts).unwrap();
+    assert_eq!(m.bus.commit(&b.guards, &b.puts), Err("guard conflict"));
+    // The loser re-reads and finds its accounting already resident.
+    let resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    let again = plan(&binding(), &snap, Some(&resident)).unwrap();
+    assert!(again.is_current());
+    assert_eq!(
+        confirm(&again, &[], std::slice::from_ref(&resident)).unwrap(),
+        a.receipt
+    );
+
+    // Confirmation needs the exact bytes at the committed version.
+    assert_eq!(
+        confirm(&a, &[committed[0] + 1], std::slice::from_ref(&resident)).unwrap_err(),
+        GrantError::ReadbackMismatch(GRANTS_RECEIPT_KEY.into())
+    );
+    assert_eq!(
+        confirm(&a, &[], std::slice::from_ref(&resident)).unwrap_err(),
+        GrantError::CommitMismatch
+    );
+    let mut moved = resident.clone();
+    moved.version += 1;
+    assert!(confirm(&again, &[], &[moved]).is_err());
+    let mut foreign = resident.clone();
+    foreign.namespace = SCHED.into();
+    assert!(confirm(&again, &[], &[foreign]).is_err());
+    assert_eq!(confirm(&a, &committed, &[resident]).unwrap(), a.receipt);
+}
+
+#[test]
+fn receipt_records_when_handoff_and_release_happened() {
+    let mut m = released_model();
+    let (_, r) = m.publish(AT);
+    let job = r.accounting.job(BUILD).unwrap();
+    assert_eq!(
+        job.handoff,
+        Some(Handoff {
+            generation: 1,
+            fence: 11,
+            at_s: 1_796_160_005
+        })
+    );
+    assert_eq!(job.release.as_ref().unwrap().at_s, 1_796_160_010);
+    assert_eq!(
+        job.versions.custody,
+        m.bus.get(SCHED, "task-grant/7").map(|r| r.version)
+    );
+    let text = r.canonical();
+    for field in [
+        r#""occupied_agent_slots":0"#,
+        r#""sleeping_handed_off_agents":1"#,
+        r#""retained_compute_grants":1"#,
+        r#""phase":"released""#,
+        r#""protocol":"native-slots-grants/v1""#,
+    ] {
+        assert!(text.contains(field), "receipt lacks {field}");
+    }
+    assert_eq!(r.digest, r.accounting.digest());
+    // A job dropping out of the read is recorded as such.
+    m.settle(BUILD, "done");
+    m.bus
+        .kv
+        .retain(|(ns, k), _| ns != SCHED || !k.ends_with("/7"));
+    let (_, r) = m.publish(AT + 10.0);
+    assert_eq!(
+        r.changes,
+        vec![Change {
+            job: BUILD,
+            from: Some((Phase::Released, Some(1))),
+            to: None,
+        }]
+    );
+}

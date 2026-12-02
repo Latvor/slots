@@ -50,7 +50,7 @@ fn lockfile_holds_only_this_package() {
 // an embedded database engine (FD-34: zero SQLite).
 // The native binding decodes Membus v2 records the host already read; it holds no
 // bus client either, so it is held to the same purity.
-const SOURCES: [(&str, &str); 5] = [
+const SOURCES: [(&str, &str); 6] = [
     (
         "src/lib.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs")),
@@ -64,6 +64,10 @@ const SOURCES: [(&str, &str); 5] = [
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/native.rs")),
     ),
     (
+        "src/grants.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/grants.rs")),
+    ),
+    (
         "src/json.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/json.rs")),
     ),
@@ -73,7 +77,7 @@ const SOURCES: [(&str, &str); 5] = [
     ),
 ];
 
-const TESTS: [(&str, &str); 4] = [
+const TESTS: [(&str, &str); 5] = [
     (
         "tests/boundary.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/boundary.rs")),
@@ -89,6 +93,10 @@ const TESTS: [(&str, &str); 4] = [
     (
         "tests/native.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/native.rs")),
+    ),
+    (
+        "tests/grants.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/grants.rs")),
     ),
 ];
 
@@ -124,5 +132,37 @@ fn library_sources_stay_pure() {
                 "{path} uses forbidden {token}"
             );
         }
+    }
+}
+
+// Brand names barred from every source, and the scheduler whose record
+// contract the grant accounting reads: its schemas, key layout and states
+// arrive through the caller's contract, so library code never names it.
+#[test]
+fn sources_name_no_barred_brand_or_bound_product() {
+    let barred = [
+        concat!("ost", "ina"),
+        concat!("stanza", "turn"),
+        concat!("head", "land"),
+        concat!("lem", "nis"),
+        concat!("tess", "aly"),
+        concat!("vin", "cula"),
+        concat!("tan", "zura"),
+        concat!("a", "ws"),
+    ];
+    for (path, source) in SOURCES.iter().chain(&TESTS) {
+        let lower = source.to_lowercase();
+        for name in &barred[..7] {
+            assert!(!lower.contains(name), "{path} names barred {name}");
+        }
+    }
+    for (path, source) in SOURCES {
+        let lower = source.to_lowercase();
+        let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+        assert!(!words.contains(&barred[7]), "{path} names a cloud provider");
+        assert!(
+            !lower.contains(concat!("line", "up")),
+            "{path} names the bound scheduler"
+        );
     }
 }

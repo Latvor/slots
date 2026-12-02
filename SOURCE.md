@@ -71,3 +71,18 @@ Rotation subjects are the owner's `pillar` field. The `native-slots-stage/v1` re
 defined here; production has no reader or writer for it, no host calls this module and no
 live command is switched. The JSON reader/writer and SHA-256 are local, so the crate stays
 dependency-free and opens no store or embedded database (FD-34).
+
+## Grant accounting relationship
+
+`src/grants.rs` reads, from evidence, the record contract written by lineup commit
+`75970b6079b740bc740ce7cf05dd3f1ba66db69b`: `src/membus/v2/task_grant.rs` (custody
+`task-grant/{id}`, `lineup.task-grant-custody.v1`, releases keyed by grant generation, the
+ticket's `requester_share` and `requester_release` fields, `charged_uses` as the original
+vector less the current grant's released share), `src/membus/v2/admission/records.rs`
+(`meta/ranked-capacity`, `lineup.capacity-cut.v1`, vectors in units of 1/1024, native
+`uses` quantities) and `src/membus/v2.rs` (`ticket/{id}`, `launch/{id}`, terminal states).
+It is a pure reimplementation, not a copy; those names reach it only through the caller's
+`Contract`, and the tests supply them as fixtures. The scheduler remains the only writer of
+tickets, launches and custody and the only admission authority; this module accounts what it
+wrote and publishes the `native-slots-grants/v1` receipt, which no production reader consumes
+yet. No host calls it and no live command is switched.

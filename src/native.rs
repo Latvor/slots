@@ -433,7 +433,7 @@ pub fn event_key(at: f64, position: u64, line: &[u8]) -> String {
     )
 }
 
-fn is_hex64(text: &str) -> bool {
+pub(crate) fn is_hex64(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -1124,76 +1124,119 @@ impl Plan {
     /// Exact Membus v2 `POST /v2/tx` body: flushed, version guarded and, when
     /// supplied, fenced by the host's lease over the stage receipt.
     pub fn transaction(&self, lease: Option<&LeaseGuard>) -> String {
-        let mut w = Writer::default();
-        w.open('{');
-        w.key("ack");
-        w.str("Flush");
-        w.key("guards");
-        w.open('[');
-        for g in &self.guards {
-            w.item();
-            w.open('{');
-            w.key("namespace");
-            w.str(&g.namespace);
-            w.key("key");
-            w.bytes(g.key.as_bytes());
-            w.key("expected");
-            match g.expected {
-                Expected::Absent => w.str("Absent"),
-                Expected::Version(v) => {
-                    w.open('{');
-                    w.key("Version");
-                    w.int(v);
-                    w.close('}');
-                }
-            }
-            w.close('}');
-        }
-        w.close(']');
-        w.key("lease_guards");
-        w.open('[');
-        if let Some(l) = lease {
-            w.item();
-            w.open('{');
-            w.key("namespace");
-            w.str(&l.namespace);
-            w.key("resource");
-            w.str(&l.resource);
-            w.key("holder");
-            w.str(&l.holder);
-            w.key("generation");
-            w.int(l.generation);
-            w.key("token");
-            w.str(&l.token);
-            w.close('}');
-        }
-        w.close(']');
-        w.key("mutations");
-        w.open('[');
-        for p in &self.puts {
-            w.item();
-            w.open('{');
-            w.key("mutation");
-            w.open('{');
-            w.key("namespace");
-            w.str(&p.namespace);
-            w.key("key");
-            w.bytes(p.key.as_bytes());
-            w.key("op");
-            w.open('{');
-            w.key("Put");
-            w.open('{');
-            w.key("value");
-            w.bytes(&p.value);
-            w.close('}');
-            w.close('}');
-            w.close('}');
-            w.close('}');
-        }
-        w.close(']');
-        w.close('}');
-        w.out
+        transaction(&self.guards, &self.puts, lease)
     }
+}
+
+/// Serde wire form of a flushed, guarded Membus v2 `POST /v2/tx` body.
+pub(crate) fn transaction(guards: &[Guard], puts: &[Put], lease: Option<&LeaseGuard>) -> String {
+    let mut w = Writer::default();
+    w.open('{');
+    w.key("ack");
+    w.str("Flush");
+    w.key("guards");
+    w.open('[');
+    for g in guards {
+        w.item();
+        w.open('{');
+        w.key("namespace");
+        w.str(&g.namespace);
+        w.key("key");
+        w.bytes(g.key.as_bytes());
+        w.key("expected");
+        match g.expected {
+            Expected::Absent => w.str("Absent"),
+            Expected::Version(v) => {
+                w.open('{');
+                w.key("Version");
+                w.int(v);
+                w.close('}');
+            }
+        }
+        w.close('}');
+    }
+    w.close(']');
+    w.key("lease_guards");
+    w.open('[');
+    if let Some(l) = lease {
+        w.item();
+        w.open('{');
+        w.key("namespace");
+        w.str(&l.namespace);
+        w.key("resource");
+        w.str(&l.resource);
+        w.key("holder");
+        w.str(&l.holder);
+        w.key("generation");
+        w.int(l.generation);
+        w.key("token");
+        w.str(&l.token);
+        w.close('}');
+    }
+    w.close(']');
+    w.key("mutations");
+    w.open('[');
+    for p in puts {
+        w.item();
+        w.open('{');
+        w.key("mutation");
+        w.open('{');
+        w.key("namespace");
+        w.str(&p.namespace);
+        w.key("key");
+        w.bytes(p.key.as_bytes());
+        w.key("op");
+        w.open('{');
+        w.key("Put");
+        w.open('{');
+        w.key("value");
+        w.bytes(&p.value);
+        w.close('}');
+        w.close('}');
+        w.close('}');
+        w.close('}');
+    }
+    w.close(']');
+    w.close('}');
+    w.out
+}
+
+/// Why committed versions or a readback do not match planned puts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CommitFault {
+    Versions,
+    Readback(String),
+}
+
+/// Check that every planned put committed at a fresh version above `replaced`
+/// and reads back with exactly the planned bytes at that version.
+pub(crate) fn check_commit(
+    puts: &[Put],
+    committed: &[u64],
+    readback: &[Record],
+    replaced: Option<u64>,
+) -> Result<(), CommitFault> {
+    if committed.len() != puts.len() || committed.contains(&0) {
+        return Err(CommitFault::Versions);
+    }
+    if readback.len() != puts.len() {
+        return Err(CommitFault::Readback("planned key set".into()));
+    }
+    for (put, version) in puts.iter().zip(committed) {
+        let found = readback
+            .iter()
+            .find(|r| r.namespace == put.namespace && r.key == put.key);
+        match found {
+            Some(r) if r.value == put.value && r.version == *version => {}
+            _ => return Err(CommitFault::Readback(put.key.clone())),
+        }
+    }
+    if let Some(version) = replaced
+        && committed.iter().any(|v| *v <= version)
+    {
+        return Err(CommitFault::Versions);
+    }
+    Ok(())
 }
 
 /// Confirm a committed plan from the commit's versions and the host's readback
@@ -1204,25 +1247,13 @@ pub fn confirm(
     committed: &[u64],
     readback: &[Record],
 ) -> Result<Receipt, PublishError> {
-    if committed.len() != plan.puts.len() || committed.contains(&0) {
-        return Err(PublishError::CommitMismatch);
-    }
-    if readback.len() != plan.puts.len() {
-        return Err(PublishError::ReadbackMismatch("planned key set".into()));
-    }
-    for (put, version) in plan.puts.iter().zip(committed) {
-        let found = readback
-            .iter()
-            .find(|r| r.namespace == put.namespace && r.key == put.key);
-        match found {
-            Some(r) if r.value == put.value && r.version == *version => {}
-            _ => return Err(PublishError::ReadbackMismatch(put.key.clone())),
-        }
-    }
-    if let Transition::Advance { version, .. } = plan.transition
-        && committed.iter().any(|v| *v <= version)
-    {
-        return Err(PublishError::CommitMismatch);
-    }
+    let replaced = match plan.transition {
+        Transition::Initial => None,
+        Transition::Advance { version, .. } => Some(version),
+    };
+    check_commit(&plan.puts, committed, readback, replaced).map_err(|fault| match fault {
+        CommitFault::Versions => PublishError::CommitMismatch,
+        CommitFault::Readback(key) => PublishError::ReadbackMismatch(key),
+    })?;
     Ok(plan.receipt.clone())
 }

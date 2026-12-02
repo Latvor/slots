@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod grants;
 mod json;
 pub mod native;
 mod sha256;
