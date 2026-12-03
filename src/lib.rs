@@ -14,6 +14,7 @@ pub mod native;
 pub mod reservation;
 mod sha256;
 pub mod stage;
+mod wire;
 
 pub type Parts = Vec<(String, f64)>;
 pub type Credits = Vec<(String, f64)>;

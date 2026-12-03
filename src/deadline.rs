@@ -5,8 +5,7 @@
 //! weekly capacity calculation. It does not grant capacity or change a physical reset.
 
 use crate::json::{Value, Writer};
-use crate::native::{self, BindError, Binding, Expected, Guard, Record};
-use crate::stage::Source;
+use crate::wire::{self, BindError, Binding, Expected, Guard, Record};
 use std::collections::{BTreeMap, BTreeSet};
 
 const FRESH_US: u64 = 300_000_000;
@@ -111,13 +110,13 @@ pub struct WeeklySnapshot {
 fn uint(v: &Value, field: &str, r: &Record) -> Result<u64, BindError> {
     v.get(field)
         .uint()
-        .ok_or_else(|| native::malformed(r, "expected an unsigned integer"))
+        .ok_or_else(|| wire::malformed(r, "expected an unsigned integer"))
 }
 
 fn timestamp(v: &Value, field: &str, r: &Record) -> Result<u64, BindError> {
     let us = uint(v, field, r)?;
     if us > i64::MAX as u64 {
-        return Err(native::malformed(
+        return Err(wire::malformed(
             r,
             "timestamp exceeds signed microseconds",
         ));
@@ -128,8 +127,8 @@ fn timestamp(v: &Value, field: &str, r: &Record) -> Result<u64, BindError> {
 fn digest<'a>(v: &'a Value, field: &str, r: &Record) -> Result<&'a str, BindError> {
     v.get(field)
         .str()
-        .filter(|s| native::is_hex64(s))
-        .ok_or_else(|| native::malformed(r, "invalid source digest"))
+        .filter(|s| wire::is_hex64(s))
+        .ok_or_else(|| wire::malformed(r, "invalid source digest"))
 }
 
 fn member_record(
@@ -144,13 +143,13 @@ fn member_record(
             key: r.key.clone(),
         });
     }
-    let value = native::decode(r)?;
+    let value = wire::decode(r)?;
     let member = value.get("member");
     if value.get("v").uint() != Some(1)
         || !matches!(member, Value::Arr(a) if a.len() == 3 &&
         a[0].str() == Some(read.backend) && a[1].str() == Some(read.incarnation) && a[2].str() == Some("seven_day"))
     {
-        return Err(native::malformed(r, "wrong weekly protocol or member"));
+        return Err(wire::malformed(r, "wrong weekly protocol or member"));
     }
     Ok(value)
 }
@@ -161,7 +160,7 @@ fn resolve(ns: &str, clock: Clock, read: &WeeklyRead<'_>) -> Result<WeeklyHorizo
     let obs = member_record(row, ns, &format!("window/v1/{member}"), read)?;
     for field in ["source_id", "source_cursor"] {
         if obs.get(field).str().is_none_or(str::is_empty) {
-            return Err(native::malformed(row, "missing ordered observation source"));
+            return Err(wire::malformed(row, "missing ordered observation source"));
         }
     }
     let observed = timestamp(&obs, "observed_at", row)?;
@@ -171,7 +170,7 @@ fn resolve(ns: &str, clock: Clock, read: &WeeklyRead<'_>) -> Result<WeeklyHorizo
         || clock.hi - observed > FRESH_US
         || reset <= clock.hi
     {
-        return Err(native::malformed(
+        return Err(wire::malformed(
             row,
             "weekly observation unavailable at this clock",
         ));
@@ -206,11 +205,11 @@ fn resolve(ns: &str, clock: Clock, read: &WeeklyRead<'_>) -> Result<WeeklyHorizo
                     }
                 })
         })
-        .ok_or_else(|| native::malformed(row, "invalid override ID"))?;
+        .ok_or_else(|| wire::malformed(row, "invalid override ID"))?;
     let armed = match (head.get("state").str(), head.get("terminal_event_id")) {
         (Some("armed"), Value::Null) if head.has("terminal_event_id") => true,
         (Some("retired"), Value::Str(event)) if !event.is_empty() => false,
-        _ => return Err(native::malformed(row, "invalid override state")),
+        _ => return Err(wire::malformed(row, "invalid override state")),
     };
     let deadline = timestamp(&head, "override_deadline", row)?;
     let set = timestamp(&head, "set_at", row)?;
@@ -227,7 +226,7 @@ fn resolve(ns: &str, clock: Clock, read: &WeeklyRead<'_>) -> Result<WeeklyHorizo
                 || bound_gen != horizon.generation
                 || bound_reset != reset))
     {
-        return Err(native::malformed(row, "inconsistent override evidence"));
+        return Err(wire::malformed(row, "inconsistent override evidence"));
     }
     horizon.head_version = Some(row.version);
     horizon.override_id = Some(id.to_owned());
@@ -250,15 +249,15 @@ impl WeeklySnapshot {
         clock: Clock,
         reads: &[WeeklyRead<'_>],
     ) -> Result<Self, BindError> {
-        if reads.is_empty() || reads.len() > native::MAX_ROWS {
+        if reads.is_empty() || reads.len() > wire::MAX_ROWS {
             return Err(BindError::InvalidBinding("weekly inputs outside row bound"));
         }
-        let ns = binding.namespace(Source::Quota);
+        let ns = binding.quota_namespace();
         let mut members = BTreeSet::new();
         let mut windows = BTreeMap::new();
         let mut valid_until_us = u64::MAX;
         for read in reads {
-            if !native::valid_profile(read.profile) {
+            if !wire::valid_profile(read.profile) {
                 return Err(BindError::InvalidBinding("invalid weekly profile"));
             }
             let horizon = resolve(ns, clock, read)?;
@@ -305,7 +304,7 @@ impl WeeklySnapshot {
     }
 
     pub(crate) fn matches_pass(&self, binding: &Binding, at: f64) -> bool {
-        self.namespace == binding.namespace(Source::Quota) && self.clock.stage_seconds() == at
+        self.namespace == binding.quota_namespace() && self.clock.stage_seconds() == at
     }
 
     pub fn guards(&self) -> impl Iterator<Item = Guard> + '_ {
