@@ -212,6 +212,67 @@ fn ordered_whole_ties_and_ties_to_even_total() {
 }
 
 #[test]
+fn renamed_and_permuted_distinct_keys_preserve_whole_slot_passes() {
+    let engine = Allocator::new(2).unwrap();
+    let vectors = [
+        ([3, 1, 0], [-1025.0, 1025.0, 1025.0]),
+        ([3, 1, 0], [-1026.0, 1026.0, 1026.0]),
+        ([2, 2, 0], [1025.0, -1025.0, 1027.0]),
+    ];
+    for keys in [["n4", "s8", "w3"], ["z5", "m2", "f6"]] {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let parts = p(&order.map(|i| (keys[i], [2.75, 1.5, 0.25][i])));
+            let minimums = m(&[(keys[0], 1), (keys[1], 1)]);
+            let priority = order.map(|i| keys[i].to_string());
+            let mut credit = Credits::new();
+            for (slots, next_credit) in vectors {
+                let preview = engine
+                    .whole_slots(Some(&parts), &credit, &minimums, &priority)
+                    .unwrap();
+                let committed = engine
+                    .whole_slots(Some(&parts), &credit, &minimums, &priority)
+                    .unwrap();
+                assert_eq!(preview, committed);
+                assert_eq!(
+                    committed.slots,
+                    Some(m(&order.map(|i| (keys[i], slots[i]))))
+                );
+                assert_eq!(
+                    committed.credit,
+                    p(&order.map(|i| (keys[i], next_credit[i])))
+                );
+                credit = committed.credit;
+                credit.reverse();
+            }
+        }
+    }
+}
+
+#[test]
+fn tied_spare_follows_lexical_key_after_renaming() {
+    let engine = Allocator::new(2).unwrap();
+    for (keys, winner) in [(["n4", "s8"], "n4"), (["z5", "m2"], "m2")] {
+        let mut parts = p(&keys.map(|key| (key, 0.5)));
+        for _ in 0..2 {
+            let waiting = p(&keys.map(|key| (key, 1025.0)));
+            for credit in [&[][..], &waiting[..]] {
+                let found = allocate(engine, &parts, credit);
+                assert_eq!(at(&found, winner), 1);
+                assert_eq!(total(&found), 1);
+            }
+            parts.reverse();
+        }
+    }
+}
+
+#[test]
 fn tenure_discriminates_incumbent_one_pass_flip() {
     let parts = p(&[("a", 1.51), ("b", 0.49)]);
     let old1 = incumbent(&parts, &[], &[], &[]);

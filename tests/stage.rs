@@ -1,6 +1,7 @@
 // Integration controls for the pure stage producer. Every input is supplied in
 // memory; no store, bus, file, process or clock is read.
 use slots_allocator::stage::*;
+use slots_allocator::{Allocation, Allocator, Credits, native};
 
 const AT: f64 = 1_796_160_000.0;
 
@@ -98,6 +99,248 @@ fn reversed(mut input: Input) -> Input {
     input.demand.reverse();
     input.pools.reverse();
     input
+}
+
+const ACTIVE: u64 = 2;
+const INFLIGHT: u64 = 1;
+
+fn supply_input(elapsed: u32, pools: [&str; 2], routes: [&str; 3]) -> Input {
+    let mut input = complete_input();
+    input.at += f64::from(elapsed);
+    input.quota = vec![
+        q(10.0, QuotaKind::Choose, Some(routes[0])),
+        q(20.0, QuotaKind::ChooseWait, Some(routes[1])),
+        q(30.0, QuotaKind::RotationRequest, Some(routes[2])),
+    ];
+    input.pools = vec![
+        pool(
+            pools[0],
+            &routes[..2],
+            Some(8.0),
+            Some((ACTIVE + INFLIGHT) as f64),
+        ),
+        pool(pools[1], &routes[2..], Some(10.0), Some(0.0)),
+    ];
+    input
+}
+
+fn supply_caller(binding: &native::Binding, at: f64, routes: [&str; 3]) -> native::CallerSnapshot {
+    let namespace = binding.namespace(Source::Quota);
+    let coverage = native::Record::new(
+        namespace,
+        native::QUOTA_STATE_COVERAGE_KEY,
+        format!(
+            r#"{{"protocol":"native-source-window/v1","source":"quota-state","complete":true,"rows":3,"since":{at},"until":{at}}}"#
+        ),
+        20,
+    );
+    let rows = routes
+        .into_iter()
+        .enumerate()
+        .map(|(i, route)| {
+            native::Record::new(
+                namespace,
+                &format!("state/{route}"),
+                format!(r#"{{"profile":"{route}","open":true}}"#),
+                10 + i as u64,
+            )
+        })
+        .collect();
+    native::caller_snapshot(
+        binding,
+        &native::CallerAcquisition {
+            at,
+            before: Some(coverage.clone()),
+            after: Some(coverage),
+            rows,
+        },
+    )
+    .unwrap()
+}
+
+fn supply_preview(
+    pool: &PoolStage,
+    routes: [(&str, f64); 2],
+    funded: u64,
+    credit: &Credits,
+) -> Allocation {
+    // The pool-slot-supply/1 fixture supplies funding and allocation caps as
+    // caller inputs. Both measured host quantities are exact whole numbers.
+    let parts = match pool.measure {
+        Measure::Measured { free, .. } => {
+            let occupied = ACTIVE + INFLIGHT;
+            let target = funded.min(9).min(occupied + free as u64);
+            let available = target.saturating_sub(occupied) as f64;
+            Some(routes.map(|(key, fraction)| (key.to_string(), fraction * available)))
+        }
+        Measure::Unknown => None,
+    };
+    Allocator::new(2)
+        .unwrap()
+        .whole_slots(parts.as_ref().map(<[_; 2]>::as_slice), credit, &[], &[])
+        .unwrap()
+}
+
+// The test caller stores credit alongside the receipt in one in-memory head.
+// The archived native receipt binds the stage and carries no allocator credit.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CommittedPass {
+    receipt: Option<native::Record>,
+    credit: Credits,
+}
+
+impl CommittedPass {
+    fn commit(&mut self, plan: &native::Plan, proposal: &Allocation, version: u64) -> bool {
+        let [put] = plan.puts.as_slice() else {
+            panic!("expected a single receipt write");
+        };
+        let [guard] = plan.guards.as_slice() else {
+            panic!("expected a single receipt guard");
+        };
+        assert_eq!((&guard.namespace, &guard.key), (&put.namespace, &put.key));
+        let expected = self.receipt.as_ref().map_or(native::Expected::Absent, |r| {
+            native::Expected::Version(r.version)
+        });
+        if guard.expected != expected {
+            return false;
+        }
+        let readback = native::Record::new(&put.namespace, &put.key, put.value.clone(), version);
+        native::confirm(plan, &[version], std::slice::from_ref(&readback)).unwrap();
+        *self = Self {
+            receipt: Some(readback),
+            credit: proposal.credit.clone(),
+        };
+        true
+    }
+}
+
+#[test]
+fn supply_v1_preview_commit_and_retry_replay() {
+    let binding = native::Binding::new("q", "r", "d", "s", "owner").unwrap();
+    for (pools, routes, swapped) in [
+        (["g7", "m2"], ["w4", "c2", "j9"], false),
+        (["z4", "b1"], ["f7", "x5", "k3"], true),
+    ] {
+        let mut order = [(routes[0], 0.75), (routes[1], 0.25)];
+        if swapped {
+            order.reverse();
+        }
+        let mut head = CommittedPass::default();
+        let mut available_slots = Vec::new();
+        for (elapsed, funded, slots, credits) in [
+            (0, 6, [2, 1], [1025.0, -1025.0]),
+            (1, 1, [0, 0], [1024.0, 1024.0]),
+        ] {
+            let input = supply_input(elapsed, pools, routes);
+            let stage = produce(&input).unwrap();
+            let mut permuted = reversed(input);
+            for pool in &mut permuted.pools {
+                pool.profiles.reverse();
+            }
+            let reordered = produce(&permuted).unwrap();
+            assert!(parity(&stage, &reordered));
+            let caller = supply_caller(&binding, stage.at, routes);
+            let pool = stage.pools.iter().find(|p| p.name == pools[0]).unwrap();
+            let prior = head.clone();
+            let proposal = supply_preview(pool, order, funded, &head.credit);
+            for _ in 0..3 {
+                assert_eq!(supply_preview(pool, order, funded, &head.credit), proposal);
+                assert_eq!(head, prior);
+            }
+            for (i, route) in routes[..2].iter().enumerate() {
+                assert!(
+                    proposal
+                        .slots
+                        .as_ref()
+                        .unwrap()
+                        .contains(&(route.to_string(), slots[i]))
+                );
+                assert!(proposal.credit.contains(&(route.to_string(), credits[i])));
+            }
+
+            let plan = native::plan(&binding, &stage, &caller, head.receipt.as_ref()).unwrap();
+            let retry = native::plan(&binding, &reordered, &caller, head.receipt.as_ref()).unwrap();
+            assert_eq!(retry, plan);
+            let version = 1000 + u64::from(elapsed);
+            assert!(head.commit(&plan, &proposal, version));
+            assert_eq!(head.credit, proposal.credit);
+            assert_ne!(head.credit, prior.credit);
+            available_slots.push(
+                proposal
+                    .slots
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|(_, slots)| slots)
+                    .sum::<u64>(),
+            );
+            let committed = head.clone();
+
+            // Simulate a lost acknowledgement. Re-evaluating from the new head
+            // would age the first cut again, but both retry paths must refuse.
+            let advanced = supply_preview(pool, order, funded, &head.credit);
+            if elapsed == 0 {
+                assert_ne!(advanced.credit, head.credit);
+            }
+            assert!(!head.commit(&retry, &advanced, version + 1));
+            assert_eq!(
+                native::plan(&binding, &stage, &caller, head.receipt.as_ref()),
+                Err(native::PublishError::StaleOrRepeated {
+                    resident: stage.at,
+                    at: stage.at,
+                }),
+            );
+            assert_eq!(head, committed);
+        }
+
+        let mut unknown = supply_input(2, pools, routes);
+        unknown.pools[0].capacity = None;
+        let mut uncovered = supply_input(2, pools, routes);
+        uncovered.before.demand = None;
+        uncovered.after.demand = None;
+        let mut incomplete = supply_input(2, pools, routes);
+        let attestation = Some(Attestation {
+            complete: false,
+            ..covered(Source::Demand)
+        });
+        incomplete.before.demand = attestation;
+        incomplete.after.demand = attestation;
+        let committed = head.clone();
+        for (input, gap, preview_slots) in [
+            (unknown, Gap::CapacityUnknown(pools[0].into()), None),
+            (
+                uncovered,
+                Gap::Source(Source::Demand, Coverage::Absent),
+                Some(3),
+            ),
+            (
+                incomplete,
+                Gap::Source(Source::Demand, Coverage::Incomplete),
+                Some(3),
+            ),
+        ] {
+            let stage = produce(&input).unwrap();
+            let caller = supply_caller(&binding, stage.at, routes);
+            let pool = stage.pools.iter().find(|p| p.name == pools[0]).unwrap();
+            let proposal = supply_preview(pool, order, 6, &head.credit);
+            let preview = proposal
+                .slots
+                .map(|slots| slots.iter().map(|(_, n)| n).sum::<u64>());
+            assert_eq!(preview, preview_slots);
+            let result = native::plan(&binding, &stage, &caller, head.receipt.as_ref());
+            let dispatchable = result.as_ref().ok().and(preview).unwrap_or(0);
+            assert_eq!(
+                result,
+                Err(native::PublishError::Refused(Refusal(vec![gap])))
+            );
+            assert_eq!(dispatchable, 0);
+            assert_eq!(head, committed);
+            if preview_slots.is_none() {
+                available_slots.push(dispatchable);
+            }
+        }
+        assert_eq!(available_slots, [3, 0, 0]);
+    }
 }
 
 #[test]
