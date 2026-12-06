@@ -16,9 +16,9 @@ archived, unadopted candidate, not an installed production replacement.
 `whole_slots(parts, credit, minimums, order)` method returns slots and numeric
 credit. Ordered entry vectors represent the identified incumbent caller's objects,
 which machine-tools has since retired; current production has no binding for
-this candidate (see [SOURCE.md](SOURCE.md)). Discard the returned credit for a
+this candidate (see SOURCE.md). Discard the returned credit for a
 preview; persist it only with the legitimate committed pass. See
-[REPRESENTATION.md](REPRESENTATION.md) before considering a binding or migration.
+REPRESENTATION.md before considering a binding or migration.
 
 `slot_holders` consumes already-resolved instance and parent identities. It drops
 only children with supplied `ConfirmedStopped` evidence. Its observation enum is
@@ -99,3 +99,5 @@ re-grant, capacity changes and requester crashes before and after handoff and re
 checks the accounting identities, single release per generation and receipt idempotency; `tests/boundary.rs` also refuses file, process, network, clock and
 embedded database use in library sources, retired and barred names in library and test
 sources, and any scheduler name in library sources.
+
+Architecture, contracts, and module relationships for this repository are maintained natively in Membus (`repo-slots`).
