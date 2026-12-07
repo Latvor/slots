@@ -16,9 +16,10 @@ archived, unadopted candidate, not an installed production replacement.
 `whole_slots(parts, credit, minimums, order)` method returns slots and numeric
 credit. Ordered entry vectors represent the identified incumbent caller's objects,
 which machine-tools has since retired; current production has no binding for
-this candidate (see SOURCE.md). Discard the returned credit for a
-preview; persist it only with the legitimate committed pass. See
-REPRESENTATION.md before considering a binding or migration.
+this candidate (historical `SOURCE.md` and `REPRESENTATION.md` were retired into
+Membus `repo-slots`). Discard the returned credit for a
+preview; persist it only with the legitimate committed pass. Consult Membus
+`repo-slots` before considering a binding or migration.
 
 `slot_holders` consumes already-resolved instance and parent identities. It drops
 only children with supplied `ConfirmedStopped` evidence. Its observation enum is
