@@ -1,30 +1,24 @@
-# Slots allocator candidate (Archived)
+# Slots (`slots-allocator`)
 
-> **Status: Archived / unadopted pure policy candidate.** Superseded in production by
-> `machine-tools/rust-slots-delivery`, which owns live slot allocation, preview,
-> compatibility computation, and final publication. This crate is retained only as
-> a standalone reference implementation and control suite; do not adopt or mix it
-> with production state without an explicit migration covering preview, committed
-> allocation, and publication.
+> **Status: Active dependency-free contract library (`native`) + unadopted root policy candidate (`Allocator`, `slot_holders`).**
+> - **Active in production:** `machine-tools/rust-slots-delivery` (and installed `slots` / `slots-host` binaries) actively pins `slots-allocator` and consumes `slots_allocator::native` (`SOURCE_WINDOW_PROTOCOL`, `BindError`, `Record`, `decode_source_window`) for typed Membus v2 source-window binding and protocol validation.
+> - **Unadopted policy candidate:** Live whole-slot allocation, preview, compatibility computation, and final publication remain owned by `machine-tools/rust-slots-delivery`. The root `Allocator` / `slot_holders` policy candidate is retained as a standalone reference implementation and control suite; do not mix its tagged-credit state with production state without an explicit migration covering preview, committed allocation, and publication.
 
-This focused, dependency-free Rust library evaluates whole-slot allocation and
-consumes supplied parent links and stopped observations. It performs no I/O,
-launches no work and selects no operating policy or caller. The source is an
-archived, unadopted candidate, not an installed production replacement.
+This focused, dependency-free Rust library provides pure, I/O-free native source-window contracts (`native`), pass snapshot/grant/cache/deadline/reservation modules (`stage`, `grants`, `cache`, `deadline`, `reservation`), and the unadopted whole-slot allocation reference (`Allocator`, `slot_holders`). It performs no I/O, launches no work, and selects no operating policy or caller.
 
 `Allocator::new(tenure)` requires an explicit positive policy choice. Its
 `whole_slots(parts, credit, minimums, order)` method returns slots and numeric
 credit. Ordered entry vectors represent the identified incumbent caller's objects,
-which machine-tools has since retired; current production has no binding for
-this candidate (historical `SOURCE.md` and `REPRESENTATION.md` were retired into
+which `machine-tools` has since retired; current production has no binding for
+the root `Allocator` / `slot_holders` candidate (historical `SOURCE.md` and `REPRESENTATION.md` were retired into
 Membus `repo-slots`). Discard the returned credit for a
 preview; persist it only with the legitimate committed pass. Consult Membus
-`repo-slots` before considering a binding or migration.
+`repo-slots` before considering a binding or migration for `Allocator`.
 
 `slot_holders` consumes already-resolved instance and parent identities. It drops
 only children with supplied `ConfirmedStopped` evidence. Its observation enum is
 a consumer boundary, not a canonical runtime reader or authentication mechanism.
-The canonical runtime adapter and actual caller adoption remain unavailable.
+The canonical runtime adapter and production caller binding for `slot_holders` remain unadopted.
 
 `stage::produce` is a pure stage snapshot producer for one pass clock. The caller
 reads each owner's coverage attestation, the quota and rotation event windows, demand
