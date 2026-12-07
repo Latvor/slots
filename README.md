@@ -30,9 +30,11 @@ canonically. A source is covered only by a complete attestation reaching back ov
 horizon and ending at most 60 s before the clock; an absent attestation never certifies
 an empty window. Incomplete stages are still produced for previews, but
 `Snapshot::require_complete` refuses them with every gap (for example absent demand or
-an unknown pool capacity). `Snapshot::canonical`, `digest` and `stage::parity` let a
-caller compare a native stage with an existing producer before switching a live
-command. Pool, profile, subject and instance names are opaque caller strings. The
+an unknown pool capacity). `Snapshot::canonical`, `digest` and `stage::parity` compare
+two `stage::Snapshot` values for deterministic parity (with capacity-relative `free` and
+`draining`); comparing against a live target-relative producer requires a host-supplied
+projection that maps its inputs into a `Snapshot` and keeps target-relative fields distinct.
+Pool, profile, subject and instance names are opaque caller strings. The
 module opens no store, bus, file, process or clock; reading the sources, holding the
 pass lock and switching any scheduled command remain the host's job.
 
@@ -48,7 +50,8 @@ a demand prefix that differs from its attested row count refuses the whole bind.
 fenced by `coverage/quota-state`, to one pass clock and refuses absent, incomplete,
 stale (over 300 s), ahead, moved, empty or miscounted state. `native::plan` turns a
 complete stage and a caller snapshot from the same clock into one guarded `/v2/tx`
-body that advances the single `stage/receipt` record (`native-slots-stage/v1`): the
+body that advances the single `stage/receipt` record (`native-slots-stage/v1`) while
+fencing the source coverage and caller state versions it read: the
 receipt names its owner, the replaced receipt version, every source coverage version,
 the caller snapshot version and digest, and the SHA-256 of the embedded canonical
 stage. A first receipt is guarded `Absent`; later ones are guarded at the version read,
@@ -68,17 +71,20 @@ sequence; every key layout, schema and state name arrives through the caller's
 `sleeping_handed_off_agents` (distinct requesters with no share still charged) and
 `retained_compute_grants` separately, with configured capacity, external capacity,
 original demand, released shares and measured occupancy, and per-job phases
-(`plain`, `foreground`, `handed-off`, `released`, `waiting`, `settled`). It refuses a ticket
-that uncharges a share no custody release covers, a custody release the ticket still
-charges, a release filed under another generation, fenced to another attempt or ahead of
-the current grant, custody whose ticket was not read, custody holding another requester,
-share or original vector, and any snapshot whose charges do not balance. `grants::plan`
-publishes one guarded `grants/receipt` record (`native-slots-grants/v1`) carrying the
-canonical accounting, its digest and each job's phase change since the replaced receipt,
-which records when a handoff and a release took effect. Replaying an unchanged
-snapshot, as after a requester crash, a repeated release or a host restart between commit
-and confirmation, plans `Current` and writes nothing; `grants::confirm` accepts only the
-exact bytes at the committed (or still-resident) version.
+(`plain`, `foreground`, `handed-off`, `released`, `waiting`, `settled`). It refuses any
+inconsistency among the rows read: a ticket that uncharges a share no custody release
+covers, a custody release the ticket still charges, a release filed under another
+generation, fenced to another attempt or ahead of the current grant, custody whose ticket
+was not read, custody holding another requester, share or original vector, and any
+snapshot whose charges do not balance; hosts verify completeness against the scheduler's
+running ticket set with `grants::account_with_running_census`. `grants::plan` publishes
+one guarded `grants/receipt` record (`native-slots-grants/v1`) fenced on both the receipt
+and the committed versions of every capacity, ticket, launch and custody row accounted,
+carrying the canonical accounting, its digest and each job's phase change since the
+replaced receipt, which records when a handoff and a release took effect. Replaying an
+unchanged snapshot, as after a requester crash, a repeated release or a host restart
+between commit and confirmation, plans `Current` and writes nothing; `grants::confirm`
+accepts only the exact bytes at the committed (or still-resident) version.
 
 Run `cargo test -j 4 --offline --locked --all-targets` with the committed
 dependency-free lockfile. Windows MSVC builds need an existing configured MSVC/SDK

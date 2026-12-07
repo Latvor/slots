@@ -1305,3 +1305,118 @@ fn receipt_transition_refuses_regressed_read_seq_even_under_later_clock() {
         }
     );
 }
+
+#[test]
+fn filetime_sized_identity_and_fence_ctime_roundtrip_through_receipt() {
+    const FILETIME_REQ: u64 = 134_411_274_049_488_112;
+    const FILETIME_FENCE: u64 = 134_411_274_049_999_999;
+    let req = Req {
+        holder: "agent-filetime",
+        pid: 4242,
+        ctime: FILETIME_REQ,
+    };
+    let mut m = Model::new(2);
+    m.dispatch(BUILD, Some(req), &build_uses());
+    m.grant(BUILD, 1, FILETIME_FENCE);
+    m.hand_off(BUILD, 1_796_160_005);
+    assert_eq!(m.release(BUILD, 1_796_160_010, None), Outcome::Released);
+
+    let snap = m.snapshot(AT);
+    let job = &snap.accounting.jobs[0];
+    assert_eq!(job.phase, Phase::Released);
+    assert_eq!(job.fence, Some(FILETIME_FENCE));
+    assert_eq!(job.requester.as_ref().unwrap().ctime, FILETIME_REQ);
+    assert_eq!(job.handoff.as_ref().unwrap().fence, FILETIME_FENCE);
+    assert_eq!(job.release.as_ref().unwrap().fence, FILETIME_FENCE);
+
+    let (_, receipt) = m.publish(AT);
+    let parsed = GrantReceipt::parse(receipt.canonical().as_bytes()).unwrap();
+    assert_eq!(parsed, receipt);
+    assert_eq!(parsed.accounting.jobs[0].fence, Some(FILETIME_FENCE));
+    assert_eq!(
+        parsed.accounting.jobs[0].requester.as_ref().unwrap().ctime,
+        FILETIME_REQ
+    );
+}
+
+#[test]
+fn planned_release_refused_when_plan_reservation_id_is_on_launch_row_only() {
+    let mut d = released_model();
+    let launch_raw = String::from_utf8(d.bus.get(SCHED, "launch/7").unwrap().value).unwrap();
+    assert!(ticket_text(&d).contains(r#""plan_reservation_id":null"#));
+    let launch_with_plan = launch_raw.replacen(
+        '{',
+        r#"{"plan_reservation_id":"plan-launch-only","#,
+        1,
+    );
+    set(&mut d, "launch/7", &launch_with_plan);
+    assert_eq!(refuse(&d), GrantError::PlannedRelease { job: BUILD });
+}
+
+#[test]
+fn account_with_running_census_refuses_omitted_running_ticket() {
+    let mut m = Model::new(2);
+    m.dispatch(BUILD, Some(AGENT_A), &build_uses());
+    m.grant(BUILD, 1, 11);
+    m.dispatch(8, Some(AGENT_B), &build_uses());
+    m.grant(8, 1, 22);
+
+    let full_keys = vec!["ticket/7".to_string(), "ticket/8".to_string()];
+    let census = RunningCensus {
+        count: 2,
+        keys_digest: running_keys_digest(&full_keys),
+    };
+    let full = m.acquire(AT);
+    assert!(account_with_running_census(&binding(), &full, &census).is_ok());
+
+    let mut omitted = m.acquire(AT);
+    omitted
+        .rows
+        .retain(|r| r.key != "ticket/8" && r.key != "launch/8");
+    assert_eq!(
+        account_with_running_census(&binding(), &omitted, &census).unwrap_err(),
+        GrantError::RunningCensusMismatch {
+            expected_count: 2,
+            observed_count: 1,
+        }
+    );
+}
+
+#[test]
+fn summed_units_beyond_max_units_refuse_fail_closed_before_receipt_lock() {
+    let mut m = Model::new(2);
+    let cap_value = format!(
+        r#"{{"schema":"lineup.capacity-cut.v1","generation":2,"valid_until":1796170000,"installed":{{"agent":{},"cpu":{},"mem":{}}},"external":{{"agent":0,"cpu":0,"mem":{}}},"ram_budget":32768,"reserve_after":30}}"#,
+        2 * U,
+        12 * U,
+        4_000_000_u64 * U,
+        2_000_000_u64 * U
+    );
+    m.bus.put(SCHED, "meta/ranked-capacity", cap_value);
+    m.dispatch(BUILD, None, &[("cpu", 1.0), ("mem", 3_000_000.0)]);
+    m.grant(BUILD, 1, 11);
+    assert_eq!(refuse(&m), GrantError::Overflow);
+}
+
+#[test]
+fn grants_plan_fences_capacity_and_row_versions_against_concurrent_advance() {
+    let mut m = released_model();
+    let snap = m.snapshot(AT);
+    let p = plan(&binding(), &snap, None).unwrap();
+    // Receipt guard + capacity + ticket/7 + launch/7 + task-grant/7.
+    assert_eq!(p.guards.len(), 5);
+    assert!(p.guards.contains(&Guard {
+        namespace: SCHED.into(),
+        key: "meta/ranked-capacity".into(),
+        expected: Expected::Version(snap.accounting.capacity_version),
+    }));
+    assert!(p.guards.contains(&Guard {
+        namespace: SCHED.into(),
+        key: "ticket/7".into(),
+        expected: Expected::Version(snap.accounting.jobs[0].versions.ticket),
+    }));
+
+    // Advancing a source input row invalidates the plan before commit.
+    m.set_capacity(2, 4);
+    assert_eq!(m.bus.commit(&p.guards, &p.puts), Err("guard conflict"));
+}

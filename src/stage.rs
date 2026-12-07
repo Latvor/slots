@@ -647,9 +647,11 @@ impl Snapshot {
         }
     }
 
-    /// Deterministic JSON text of the stage. Equal stages render equal text,
-    /// whatever order their inputs arrived in, so callers can compare a native
-    /// stage with an existing producer's before switching a live command.
+    /// Deterministic JSON text of the stage. Equal `Snapshot` values render
+    /// equal text regardless of input arrival order, for `Snapshot`-vs-`Snapshot`
+    /// parity (`stage::parity`). Comparing against a live producer whose `free`
+    /// and `draining` fields are target-relative (rather than capacity-relative)
+    /// requires a host-supplied projection into `Snapshot`.
     pub fn canonical(&self) -> String {
         self.canonical_with_weekly(None)
     }

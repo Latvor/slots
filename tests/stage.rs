@@ -194,9 +194,13 @@ impl CommittedPass {
         let [put] = plan.puts.as_slice() else {
             panic!("expected a single receipt write");
         };
-        let [guard] = plan.guards.as_slice() else {
-            panic!("expected a single receipt guard");
+        let Some(guard) = plan.guards.first() else {
+            panic!("expected receipt guard first");
         };
+        assert!(plan.guards.len() > 1, "expected source coverage fences alongside receipt guard");
+        assert!(plan.guards[1..]
+            .iter()
+            .all(|g| matches!(g.expected, native::Expected::Version(v) if v > 0)));
         assert_eq!((&guard.namespace, &guard.key), (&put.namespace, &put.key));
         let expected = self.receipt.as_ref().map_or(native::Expected::Absent, |r| {
             native::Expected::Version(r.version)

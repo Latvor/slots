@@ -26,21 +26,25 @@
 //! * `retained_compute_grants`: running jobs whose requester share is released
 //!   while the payload still holds the rest of its original vector.
 //!
-//! It refuses, fail-closed, any record set in which a share could be counted
-//! twice or not at all: a ticket that uncharges a share without a custody
-//! release for its current grant (ghost release), a custody release of the
-//! current grant that the ticket still charges (split release), a release
-//! filed under another generation, fenced to another attempt or ahead of the
-//! current grant, a custody row whose ticket was not read (ghost custody), and
-//! a custody original vector that differs from the ticket's. A JSON object
-//! cannot repeat a generation key, so at most one release per generation is
-//! representable at all.
+//! It refuses, fail-closed, any inconsistency among the rows read in which a
+//! share could be counted twice or not at all: a ticket that uncharges a share
+//! without a custody release for its current grant (ghost release), a custody
+//! release of the current grant that the ticket still charges (split release),
+//! a release filed under another generation, fenced to another attempt or ahead
+//! of the current grant, a custody row whose ticket was not read (ghost
+//! custody), and a custody original vector that differs from the ticket's. A
+//! JSON object cannot repeat a generation key, so at most one release per
+//! generation is representable at all. To also guard against an omitted running
+//! ticket in the host's read cut, supply the host's running-set census via
+//! [`account_with_running_census`].
 //!
 //! [`plan`] turns a snapshot into one guarded `/v2/tx` advancing the single
-//! `grants/receipt` record, with the per-job phase changes since the resident
-//! receipt. Replaying an unchanged snapshot — after a requester crash, a
-//! repeated release or a host restart between commit and confirmation — plans
-//! [`GrantTransition::Current`] and writes nothing.
+//! `grants/receipt` record, fenced on both the receipt version and the
+//! committed versions of every capacity, ticket, launch and custody row read,
+//! with the per-job phase changes since the resident receipt. Replaying an
+//! unchanged snapshot — after a requester crash, a repeated release or a host
+//! restart between commit and confirmation — plans [`GrantTransition::Current`]
+//! and writes nothing.
 
 use crate::json::{self, Value, Writer};
 use crate::native::{self, CommitFault, Expected, Guard, LeaseGuard, Put, Record};
@@ -192,6 +196,31 @@ impl GrantBinding {
     pub fn contract(&self) -> &Contract {
         &self.contract
     }
+}
+
+/// Host-attested census of the running ticket keys present at the read sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningCensus {
+    pub count: u64,
+    /// SHA-256 over the canonical JSON array of sorted running ticket keys.
+    pub keys_digest: String,
+}
+
+/// Canonical SHA-256 digest of a set of running ticket keys for [`RunningCensus`].
+pub fn running_keys_digest<I, S>(keys: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let sorted: BTreeSet<String> = keys.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let mut w = Writer::default();
+    w.open('[');
+    for key in &sorted {
+        w.item();
+        w.str(key);
+    }
+    w.close(']');
+    sha256::hex(w.out.as_bytes())
 }
 
 /// Records the host read at one Membus v2 read sequence.
@@ -455,6 +484,11 @@ pub enum GrantError {
     Overflow,
     /// Running jobs do not charge exactly their originals less released shares.
     Unbalanced,
+    /// Running ticket rows read disagree with the host-attested running census.
+    RunningCensusMismatch {
+        expected_count: u64,
+        observed_count: u64,
+    },
     ForeignRecord {
         namespace: String,
         key: String,
@@ -522,6 +556,13 @@ impl fmt::Display for GrantError {
             }
             Self::Overflow => write!(f, "resource totals overflow"),
             Self::Unbalanced => write!(f, "charged, original and released totals disagree"),
+            Self::RunningCensusMismatch {
+                expected_count,
+                observed_count,
+            } => write!(
+                f,
+                "running ticket set ({observed_count}) disagrees with attested census ({expected_count})"
+            ),
             Self::ForeignRecord { namespace, key } => {
                 write!(f, "prior record {namespace}/{key} is not the slot receipt")
             }
@@ -595,11 +636,30 @@ fn positive(value: &Value, key: &str, field: &'static str) -> Result<u64, GrantE
         .ok_or_else(|| malformed(key, field))
 }
 
+fn positive_uint(value: &Value, key: &str, field: &'static str) -> Result<u64, GrantError> {
+    value
+        .get(field)
+        .uint()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| malformed(key, field))
+}
+
 fn optional(value: &Value, key: &str, field: &'static str) -> Result<Option<u64>, GrantError> {
     match value.get(field) {
         Value::Null => Ok(None),
         v => v
             .count()
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| malformed(key, field)),
+    }
+}
+
+fn optional_uint(value: &Value, key: &str, field: &'static str) -> Result<Option<u64>, GrantError> {
+    match value.get(field) {
+        Value::Null => Ok(None),
+        v => v
+            .uint()
             .filter(|n| *n > 0)
             .map(Some)
             .ok_or_else(|| malformed(key, field)),
@@ -650,7 +710,11 @@ fn subtract(from: &Vector, take: &Vector) -> Option<Vector> {
 fn add_into(total: &mut Vector, add: &Vector) -> Result<(), GrantError> {
     for (name, n) in add {
         let slot = total.entry(name.clone()).or_default();
-        *slot = slot.checked_add(*n).ok_or(GrantError::Overflow)?;
+        let next = slot.checked_add(*n).ok_or(GrantError::Overflow)?;
+        if next > MAX_UNITS {
+            return Err(GrantError::Overflow);
+        }
+        *slot = next;
     }
     Ok(())
 }
@@ -661,14 +725,14 @@ fn requester(value: &Value, key: &str) -> Result<Requester, GrantError> {
         .str()
         .filter(|h| valid_name(h) && !h.trim().is_empty())
         .ok_or_else(|| malformed(key, "requester holder"))?;
-    let pid = positive(value, key, "pid")?;
+    let pid = positive_uint(value, key, "pid")?;
     if pid > u64::from(u32::MAX) {
         return Err(malformed(key, "pid"));
     }
     Ok(Requester {
         holder: holder.into(),
         pid,
-        ctime: positive(value, key, "ctime")?,
+        ctime: positive_uint(value, key, "ctime")?,
     })
 }
 
@@ -733,7 +797,7 @@ fn ticket(record: &Record, id: u64, contract: &Contract) -> Result<Ticket, Grant
         Value::Null => None,
         v => Some(TicketRelease {
             generation: positive(v, key, "grant_generation")?,
-            fence: positive(v, key, "fence_ctime")?,
+            fence: positive_uint(v, key, "fence_ctime")?,
             released: units_vector(v.get("released"), false)
                 .ok_or_else(|| malformed(key, "released share"))?,
         }),
@@ -751,6 +815,7 @@ fn ticket(record: &Record, id: u64, contract: &Contract) -> Result<Ticket, Grant
 struct Launch {
     generation: Option<u64>,
     fence: Option<u64>,
+    planned: bool,
     version: u64,
 }
 
@@ -765,7 +830,8 @@ fn launch(record: &Record, id: u64) -> Result<Launch, GrantError> {
     }
     Ok(Launch {
         generation: optional(&value, key, "lease_generation")?,
-        fence: optional(&value, key, "fence_ctime")?,
+        fence: optional_uint(&value, key, "fence_ctime")?,
+        planned: !matches!(value.get("plan_reservation_id"), Value::Null),
         version: record.version,
     })
 }
@@ -823,7 +889,7 @@ fn custody(record: &Record, id: u64, contract: &Contract) -> Result<Custody, Gra
         releases.insert(
             generation,
             (
-                positive(entry, key, "fence_ctime")?,
+                positive_uint(entry, key, "fence_ctime")?,
                 released,
                 count(entry, key, "released_at_s")?,
                 cause,
@@ -838,7 +904,7 @@ fn custody(record: &Record, id: u64, contract: &Contract) -> Result<Custody, Gra
             .ok_or_else(|| malformed(key, "custody share"))?,
         handoff: Handoff {
             generation: positive(handoff, key, "grant_generation")?,
-            fence: positive(handoff, key, "fence_ctime")?,
+            fence: positive_uint(handoff, key, "fence_ctime")?,
             at_s: count(handoff, key, "handed_off_at_s")?,
         },
         releases,
@@ -918,6 +984,38 @@ fn rows_digest(rows: &BTreeMap<&str, &Record>) -> String {
 
 // -------------------------------------------------------------- accounting
 
+/// Account one snapshot's agent-slot release against retained compute grants,
+/// verifying completeness of the running ticket set against a host-attested
+/// [`RunningCensus`].
+pub fn account_with_running_census(
+    binding: &GrantBinding,
+    acquisition: &GrantAcquisition,
+    census: &RunningCensus,
+) -> Result<GrantSnapshot, GrantError> {
+    if !native::is_hex64(&census.keys_digest) {
+        return Err(GrantError::InvalidBinding(
+            "running census digest is not a 64-hex SHA-256",
+        ));
+    }
+    let snapshot = account(binding, acquisition)?;
+    let prefix = binding.contract().ticket_prefix.as_str();
+    let running_keys: Vec<String> = snapshot
+        .accounting
+        .jobs
+        .iter()
+        .filter(|j| j.phase.running())
+        .map(|j| format!("{prefix}{}", j.job))
+        .collect();
+    let observed_count = running_keys.len() as u64;
+    if observed_count != census.count || running_keys_digest(&running_keys) != census.keys_digest {
+        return Err(GrantError::RunningCensusMismatch {
+            expected_count: census.count,
+            observed_count,
+        });
+    }
+    Ok(snapshot)
+}
+
 /// Account one snapshot's agent-slot release against retained compute grants.
 pub fn account(
     binding: &GrantBinding,
@@ -927,7 +1025,7 @@ pub fn account(
     if !at.is_finite() || at < 0.0 {
         return Err(GrantError::InvalidClock);
     }
-    if acquisition.read_seq == 0 {
+    if acquisition.read_seq == 0 || acquisition.read_seq > (1u64 << 53) {
         return Err(GrantError::InvalidReadSequence);
     }
     let contract = &binding.contract;
@@ -1151,7 +1249,8 @@ fn job(
         let (Some(g), Some(f)) = (generation, fence) else {
             return Err(GrantError::Unfenced { job: id });
         };
-        if t.planned
+        let planned = t.planned || l.as_ref().is_some_and(|l| l.planned);
+        if planned
             && (t.release.is_some() || c.as_ref().is_some_and(|c| c.releases.contains_key(&g)))
         {
             return Err(GrantError::PlannedRelease { job: id });
@@ -1321,19 +1420,23 @@ impl Job {
             Value::Null => Some(None),
             v => v.count().map(Some),
         };
+        let opt_uint = |v: &Value| match v {
+            Value::Null => Some(None),
+            v => v.uint().map(Some),
+        };
         let requester = match v.get("requester") {
             Value::Null => None,
             r => Some(Requester {
                 holder: r.get("holder").str()?.into(),
-                pid: r.get("pid").count()?,
-                ctime: r.get("ctime").count()?,
+                pid: r.get("pid").uint()?,
+                ctime: r.get("ctime").uint()?,
             }),
         };
         let handoff = match v.get("handoff") {
             Value::Null => None,
             h => Some(Handoff {
                 generation: h.get("generation").count()?,
-                fence: h.get("fence").count()?,
+                fence: h.get("fence").uint()?,
                 at_s: h.get("at_s").count()?,
             }),
         };
@@ -1341,7 +1444,7 @@ impl Job {
             Value::Null => None,
             r => Some(Release {
                 generation: r.get("generation").count()?,
-                fence: r.get("fence").count()?,
+                fence: r.get("fence").uint()?,
                 at_s: r.get("at_s").count()?,
                 cause: match (r.get("cause").str()?, r.get("evidence_sha256")) {
                     ("requester", Value::Null) => Cause::Requester,
@@ -1357,7 +1460,7 @@ impl Job {
             job: v.get("job").count()?,
             phase: Phase::parse(v.get("phase").str()?)?,
             generation: opt(v.get("generation"))?,
-            fence: opt(v.get("fence"))?,
+            fence: opt_uint(v.get("fence"))?,
             requester,
             original: units_vector(v.get("original"), true)?,
             charged: units_vector(v.get("charged"), true)?,
@@ -1805,14 +1908,71 @@ pub fn plan(
     if value.len() > MAX_RECEIPT_BYTES {
         return Err(GrantError::ReceiptTooLarge);
     }
+    GrantReceipt::parse(&value)?;
+    let source_ns = binding.source_namespace();
+    let contract = binding.contract();
+    let mut guards = vec![Guard {
+        namespace: ns.into(),
+        key: GRANTS_RECEIPT_KEY.into(),
+        expected,
+    }];
+    if snapshot.accounting.capacity_version == 0 {
+        return Err(GrantError::ZeroVersion {
+            namespace: source_ns.into(),
+            key: contract.capacity_key.clone(),
+        });
+    }
+    guards.push(Guard {
+        namespace: source_ns.into(),
+        key: contract.capacity_key.clone(),
+        expected: Expected::Version(snapshot.accounting.capacity_version),
+    });
+    for j in &snapshot.accounting.jobs {
+        let ticket_key = format!("{}{}", contract.ticket_prefix, j.job);
+        if j.versions.ticket == 0 {
+            return Err(GrantError::ZeroVersion {
+                namespace: source_ns.into(),
+                key: ticket_key,
+            });
+        }
+        guards.push(Guard {
+            namespace: source_ns.into(),
+            key: ticket_key,
+            expected: Expected::Version(j.versions.ticket),
+        });
+        if let Some(v) = j.versions.launch {
+            let launch_key = format!("{}{}", contract.launch_prefix, j.job);
+            if v == 0 {
+                return Err(GrantError::ZeroVersion {
+                    namespace: source_ns.into(),
+                    key: launch_key,
+                });
+            }
+            guards.push(Guard {
+                namespace: source_ns.into(),
+                key: launch_key,
+                expected: Expected::Version(v),
+            });
+        }
+        if let Some(v) = j.versions.custody {
+            let custody_key = format!("{}{}", contract.custody_prefix, j.job);
+            if v == 0 {
+                return Err(GrantError::ZeroVersion {
+                    namespace: source_ns.into(),
+                    key: custody_key,
+                });
+            }
+            guards.push(Guard {
+                namespace: source_ns.into(),
+                key: custody_key,
+                expected: Expected::Version(v),
+            });
+        }
+    }
     Ok(GrantPlan {
         transition,
         namespace: ns.into(),
-        guards: vec![Guard {
-            namespace: ns.into(),
-            key: GRANTS_RECEIPT_KEY.into(),
-            expected,
-        }],
+        guards,
         puts: vec![Put {
             namespace: ns.into(),
             key: GRANTS_RECEIPT_KEY.into(),

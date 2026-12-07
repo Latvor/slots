@@ -108,13 +108,7 @@ impl CachedPass {
                 Some((w, now)),
             )?
         } else {
-            let mut plan = native::plan(&self.binding, &self.stage, &self.caller, prior)?;
-            plan.guards.extend(native::coverage_guards(
-                &self.binding,
-                &self.stage,
-                &self.caller,
-            )?);
-            plan
+            native::plan(&self.binding, &self.stage, &self.caller, prior)?
         };
         plan.guards.push(Guard {
             namespace: self.binding.stage_namespace().into(),

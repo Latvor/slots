@@ -301,12 +301,14 @@ fn demand_row(record: &Record) -> Result<DemandRow, BindError> {
                 .ok_or_else(|| malformed(record, "demand limit is not a count"))?,
         ),
     };
+    let phase_waiting = flag(record, &value, "phase_waiting")?;
+    let wake_pending = flag(record, &value, "wake_pending")?;
     Ok(DemandRow {
         at,
         instance: instance.into(),
         running: count("running")?,
         could_use: count("could_use")?,
-        waiting: flag(record, &value, "phase_waiting")? || flag(record, &value, "wake_pending")?,
+        waiting: phase_waiting || wake_pending,
         max_acting,
     })
 }
@@ -816,7 +818,7 @@ pub(crate) fn plan_pass(
     if caller.at != stage.at {
         return Err(PublishError::CallerClock);
     }
-    let mut source_guards = Vec::new();
+    let mut source_guards = coverage_guards(binding, stage, caller)?;
     let (text, caller_digest) = if let Some((weekly, now)) = weekly {
         if !weekly.matches_pass(binding, stage.at) || !weekly.valid_at(now) {
             return Err(PublishError::WeeklyEvidence(
@@ -833,7 +835,6 @@ pub(crate) fn plan_pass(
         {
             return Err(PublishError::WeeklyEvidence("unbound profile"));
         }
-        source_guards = coverage_guards(binding, stage, caller)?;
         source_guards.extend(weekly.guards());
         let evidence = weekly.canonical();
         (
@@ -889,6 +890,8 @@ pub(crate) fn plan_pass(
         digest: sha256::hex(text.as_bytes()),
         stage: text,
     };
+    let value = receipt.canonical().into_bytes();
+    Receipt::parse(&value)?;
     let mut guards = vec![Guard {
         namespace: ns.into(),
         key: RECEIPT_KEY.into(),
@@ -901,7 +904,7 @@ pub(crate) fn plan_pass(
         puts: vec![Put {
             namespace: ns.into(),
             key: RECEIPT_KEY.into(),
-            value: receipt.canonical().into_bytes(),
+            value,
         }],
         receipt,
     })

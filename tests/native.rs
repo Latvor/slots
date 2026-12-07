@@ -607,14 +607,20 @@ fn key_bytes(key: &str) -> String {
 fn first_stage_publishes_an_owned_receipt_under_an_absent_guard() {
     let p = planned(AT, None).unwrap();
     assert_eq!(p.transition, Transition::Initial);
+    assert_eq!(p.guards.len(), 5);
     assert_eq!(
-        p.guards,
-        [Guard {
+        p.guards[0],
+        Guard {
             namespace: STAGE.into(),
             key: RECEIPT_KEY.into(),
             expected: Expected::Absent
-        }]
+        }
     );
+    assert!(p.guards.contains(&Guard {
+        namespace: QUOTA.into(),
+        key: QUOTA_STATE_COVERAGE_KEY.into(),
+        expected: Expected::Version(77)
+    }));
     assert_eq!(p.puts.len(), 1);
     assert_eq!(
         (p.puts[0].namespace.as_str(), p.puts[0].key.as_str()),
@@ -638,7 +644,10 @@ fn first_stage_publishes_an_owned_receipt_under_an_absent_guard() {
     let tx = p.transaction(None);
     let key = key_bytes(RECEIPT_KEY);
     assert!(tx.starts_with(&format!(
-        r#"{{"ack":"Flush","guards":[{{"namespace":"{STAGE}","key":[{key}],"expected":"Absent"}}],"lease_guards":[],"mutations":[{{"mutation":{{"namespace":"{STAGE}","key":[{key}],"op":{{"Put":{{"value":["#
+        r#"{{"ack":"Flush","guards":[{{"namespace":"{STAGE}","key":[{key}],"expected":"Absent"}},"#
+    )));
+    assert!(tx.contains(&format!(
+        r#""lease_guards":[],"mutations":[{{"mutation":{{"namespace":"{STAGE}","key":[{key}],"op":{{"Put":{{"value":["#
     )));
     assert!(tx.ends_with("]}}}}]}"));
     let lease = LeaseGuard {
@@ -1120,4 +1129,97 @@ fn a_hundred_concurrent_readers_share_one_decode_and_one_acquisition() {
         pass.plan(None, clock(AT_US)).unwrap_err(),
         PublishError::PassReplaced
     );
+}
+
+#[test]
+fn demand_row_refuses_non_bool_wake_pending_even_when_phase_waiting_is_true() {
+    let mut acq = acquisition();
+    let row = acq
+        .rows
+        .iter_mut()
+        .find(|r| r.key.starts_with("demand/"))
+        .unwrap();
+    let original = String::from_utf8(row.value.clone()).unwrap();
+    let bad = original
+        .replace(r#""phase_waiting":false"#, r#""phase_waiting":true"#)
+        .replace(r#""wake_pending":null"#, r#""wake_pending":"yes""#);
+    assert_ne!(bad, original);
+    assert!(bad.contains(r#""phase_waiting":true"#));
+    row.value = bad.into_bytes();
+    assert!(matches!(
+        bind(&binding(), &acq),
+        Err(BindError::Malformed { .. })
+    ));
+}
+
+#[test]
+fn direct_plan_refuses_zero_version_snapshot_and_fences_coverage_versions() {
+    let mut stage = produce(&binding(), &acquisition()).unwrap();
+    let caller = caller_snapshot(&binding(), &caller()).unwrap();
+    stage.versions.insert(Source::Quota, 0);
+    assert_eq!(
+        plan(&binding(), &stage, &caller, None).unwrap_err(),
+        PublishError::MissingCoverageVersion
+    );
+
+    let stage = produce(&binding(), &acquisition()).unwrap();
+    let mut zero_caller = caller.clone();
+    zero_caller.version = 0;
+    assert_eq!(
+        plan(&binding(), &stage, &zero_caller, None).unwrap_err(),
+        PublishError::MissingCoverageVersion
+    );
+
+    let direct = plan(&binding(), &stage, &caller, None).unwrap();
+    assert_eq!(direct.guards.len(), 5);
+    for source in Source::ALL {
+        assert!(direct.guards.contains(&Guard {
+            namespace: binding().namespace(source).into(),
+            key: Binding::coverage_key(source),
+            expected: Expected::Version(stage.versions[&source]),
+        }));
+    }
+    assert!(direct.guards.contains(&Guard {
+        namespace: binding().namespace(Source::Quota).into(),
+        key: QUOTA_STATE_COVERAGE_KEY.into(),
+        expected: Expected::Version(caller.version),
+    }));
+}
+
+#[test]
+fn retired_weekly_head_above_current_seq_and_generation_binds_inactive_with_version_guard() {
+    let d = (1_u64 << 53) + 1;
+    let (obs, head) = weekly_rows("p1", d - 10, d + 1000, d);
+    let retired = change(
+        &change(
+            &change(
+                &head,
+                r#""state":"armed","terminal_event_id":null"#,
+                r#""state":"retired","terminal_event_id":"event/1""#,
+            ),
+            r#""bound_obs_seq":1"#,
+            r#""bound_obs_seq":99"#,
+        ),
+        r#""bound_generation":17"#,
+        r#""bound_generation":42"#,
+    );
+    let restarted_obs = change(
+        &change(&obs, r#""obs_seq":2"#, r#""obs_seq":1"#),
+        r#""reset_generation":17"#,
+        r#""reset_generation":3"#,
+    );
+    let snap = WeeklySnapshot::bind(
+        &binding(),
+        clock(d - 1),
+        &[weekly_read("p1", &restarted_obs, Some(&retired))],
+    )
+    .unwrap();
+    let h = &snap.windows()["p1"];
+    assert!(!h.override_active);
+    assert_eq!(h.head_version, Some(retired.version));
+    assert!(snap.guards().any(|g| g == Guard {
+        namespace: QUOTA.into(),
+        key: retired.key.clone(),
+        expected: Expected::Version(retired.version),
+    }));
 }

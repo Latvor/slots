@@ -211,6 +211,11 @@ fn resolve(ns: &str, clock: Clock, read: &WeeklyRead<'_>) -> Result<WeeklyHorizo
         (Some("retired"), Value::Str(event)) if !event.is_empty() => false,
         _ => return Err(wire::malformed(row, "invalid override state")),
     };
+    horizon.head_version = Some(row.version);
+    horizon.override_id = Some(id.to_owned());
+    if !armed {
+        return Ok(horizon);
+    }
     let deadline = timestamp(&head, "override_deadline", row)?;
     let set = timestamp(&head, "set_at", row)?;
     let bound_reset = timestamp(&head, "bound_resets_at", row)?;
@@ -228,10 +233,7 @@ fn resolve(ns: &str, clock: Clock, read: &WeeklyRead<'_>) -> Result<WeeklyHorizo
     {
         return Err(wire::malformed(row, "inconsistent override evidence"));
     }
-    horizon.head_version = Some(row.version);
-    horizon.override_id = Some(id.to_owned());
-    if armed
-        && set <= clock.lo
+    if set <= clock.lo
         && clock.hi < deadline
         && bound_reset == reset
         && bound_gen == horizon.generation
