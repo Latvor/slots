@@ -1282,3 +1282,26 @@ fn receipt_records_when_handoff_and_release_happened() {
         }]
     );
 }
+
+#[test]
+fn receipt_transition_refuses_regressed_read_seq_even_under_later_clock() {
+    let mut m = released_model();
+    let (_, initial) = m.publish(AT);
+    let resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    let older_seq = initial.read_seq - 1;
+    assert!(older_seq > 0);
+
+    // Mutate scheduler state so accounting digest differs, then construct a snapshot
+    // with a strictly later pass clock but an older read_seq.
+    m.grant(BUILD, 2, 12);
+    let mut regressed = m.snapshot(AT + 10.0);
+    regressed.read_seq = older_seq;
+
+    assert_eq!(
+        plan(&binding(), &regressed, Some(&resident)).unwrap_err(),
+        GrantError::StaleReadSequence {
+            resident: initial.read_seq,
+            read_seq: older_seq,
+        }
+    );
+}

@@ -467,6 +467,10 @@ pub enum GrantError {
         resident: f64,
         at: f64,
     },
+    StaleReadSequence {
+        resident: u64,
+        read_seq: u64,
+    },
     ReceiptTooLarge,
     CommitMismatch,
     ReadbackMismatch(String),
@@ -528,6 +532,10 @@ impl fmt::Display for GrantError {
             Self::StaleOrRepeated { resident, at } => write!(
                 f,
                 "accounting at {at} does not advance resident accounting at {resident}"
+            ),
+            Self::StaleReadSequence { resident, read_seq } => write!(
+                f,
+                "accounting read_seq {read_seq} regresses behind resident read_seq {resident}"
             ),
             Self::ReceiptTooLarge => write!(f, "slot receipt exceeds its bound"),
             Self::CommitMismatch => write!(f, "committed versions differ from the plan"),
@@ -1759,6 +1767,12 @@ pub fn plan(
                 return Err(GrantError::StaleOrRepeated {
                     resident: receipt.at,
                     at: snapshot.at,
+                });
+            }
+            if snapshot.read_seq < receipt.read_seq {
+                return Err(GrantError::StaleReadSequence {
+                    resident: receipt.read_seq,
+                    read_seq: snapshot.read_seq,
                 });
             }
             Some((receipt, record.version))
