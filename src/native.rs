@@ -401,7 +401,7 @@ pub struct CallerState {
     pub version: u64,
 }
 
-/// The quota owner's confirmed profile states, bound to one pass clock.
+/// The quota owner's confirmed profile states, bound to one pass clock and binding.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallerSnapshot {
     /// Pass clock the snapshot was bound at.
@@ -411,9 +411,14 @@ pub struct CallerSnapshot {
     /// Version of the owner's coverage record.
     pub version: u64,
     pub profiles: BTreeMap<String, CallerState>,
+    binding: Binding,
 }
 
 impl CallerSnapshot {
+    /// The effective [`Binding`] under which this caller snapshot was bound.
+    pub fn binding(&self) -> &Binding {
+        &self.binding
+    }
     pub fn open_profiles(&self) -> Vec<&str> {
         self.profiles
             .iter()
@@ -544,6 +549,7 @@ pub fn caller_snapshot(
         sampled: json::zero(sampled),
         version: record.version,
         profiles,
+        binding: binding.clone(),
     })
 }
 
@@ -716,6 +722,8 @@ pub struct Plan {
 pub enum PublishError {
     /// The stage is incomplete; a live pass refuses it with every gap.
     Refused(Refusal),
+    /// The caller snapshot was bound under a different binding.
+    BindingMismatch,
     /// The caller snapshot was bound at a different pass clock.
     CallerClock,
     PassReplaced,
@@ -748,6 +756,9 @@ impl fmt::Display for PublishError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(r) => write!(f, "{r}"),
+            Self::BindingMismatch => {
+                write!(f, "caller snapshot was bound under a different binding")
+            }
             Self::CallerClock => write!(f, "caller snapshot is bound to another pass clock"),
             Self::PassReplaced => write!(f, "cached pass has been replaced"),
             Self::MissingCoverageVersion => write!(f, "pass has no committed coverage version"),
@@ -814,6 +825,9 @@ pub(crate) fn plan_pass(
     prior: Option<&Record>,
     weekly: Option<(&WeeklySnapshot, Clock)>,
 ) -> Result<Plan, PublishError> {
+    if caller.binding != *binding {
+        return Err(PublishError::BindingMismatch);
+    }
     stage.require_complete().map_err(PublishError::Refused)?;
     if caller.at != stage.at {
         return Err(PublishError::CallerClock);

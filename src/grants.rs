@@ -393,12 +393,20 @@ pub struct Accounting {
     pub jobs: Vec<Job>,
 }
 
-/// An accounting bound to its pass clock and read sequence.
+/// An accounting bound to its pass clock, read sequence and effective binding.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GrantSnapshot {
     pub at: f64,
     pub read_seq: u64,
     pub accounting: Accounting,
+    binding: GrantBinding,
+}
+
+impl GrantSnapshot {
+    /// The effective [`GrantBinding`] under which this snapshot was accounted.
+    pub fn binding(&self) -> &GrantBinding {
+        &self.binding
+    }
 }
 
 /// Why records cannot be accounted or a receipt cannot be published.
@@ -1136,6 +1144,7 @@ pub fn account(
     Ok(GrantSnapshot {
         at: json::zero(at),
         read_seq: acquisition.read_seq,
+        binding: binding.clone(),
         accounting: Accounting {
             capacity_version: cap.version,
             capacity_generation: cap.generation,
@@ -1834,10 +1843,24 @@ pub fn plan(
     snapshot: &GrantSnapshot,
     prior: Option<&Record>,
 ) -> Result<GrantPlan, GrantError> {
+    if snapshot.binding.source_namespace() != binding.source_namespace()
+        || snapshot.binding.contract() != binding.contract()
+    {
+        return Err(GrantError::InvalidBinding(
+            "snapshot was accounted under a different binding",
+        ));
+    }
     let ns = binding.receipt_namespace();
     let digest = snapshot.accounting.digest();
     let resident = match prior {
-        None => None,
+        None => {
+            if snapshot.binding != *binding {
+                return Err(GrantError::InvalidBinding(
+                    "snapshot was accounted under a different binding",
+                ));
+            }
+            None
+        }
         Some(record) => {
             if record.namespace != ns || record.key != GRANTS_RECEIPT_KEY {
                 return Err(GrantError::ForeignRecord {
@@ -1854,6 +1877,11 @@ pub fn plan(
             let receipt = GrantReceipt::parse(&record.value)?;
             if receipt.owner != binding.owner() {
                 return Err(GrantError::ForeignOwner(receipt.owner));
+            }
+            if snapshot.binding != *binding {
+                return Err(GrantError::InvalidBinding(
+                    "snapshot was accounted under a different binding",
+                ));
             }
             if receipt.digest == digest {
                 return Ok(GrantPlan {

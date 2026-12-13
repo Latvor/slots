@@ -151,10 +151,10 @@ impl PassCache {
         now: Clock,
         load: impl FnOnce(&Binding) -> Result<PassRecords, BindError>,
     ) -> Result<Arc<CachedPass>, BindError> {
-        let mut entry = self
-            .entry
-            .lock()
-            .map_err(|_| BindError::InvalidBinding("pass loader panicked"))?;
+        let mut entry = self.entry.lock().unwrap_or_else(|poisoned| {
+            self.entry.clear_poison();
+            poisoned.into_inner()
+        });
         let latest = self.latest.load(Ordering::Relaxed);
         if revision == 0 || revision < latest {
             return Err(BindError::CallerMoved);

@@ -80,7 +80,15 @@ const SOURCES: [(&str, &str); 9] = [
     ),
 ];
 
-const TESTS: [(&str, &str); 6] = [
+const TESTS: [(&str, &str); 8] = [
+    (
+        "tests/binding_provenance.rs",
+        include_str!("../tests/binding_provenance.rs"),
+    ),
+    (
+        "tests/passcache_recovery.rs",
+        include_str!("../tests/passcache_recovery.rs"),
+    ),
     (
         "tests/reservation.rs",
         include_str!("../tests/reservation.rs"),
