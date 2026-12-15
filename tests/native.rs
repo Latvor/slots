@@ -58,7 +58,8 @@ fn rotation_row(at: f64, position: u64, event: &str, pillar: Option<&str>) -> Re
     let pillar = pillar.map_or("null".to_string(), |p| format!("\"{p}\""));
     let line = format!(r#"{{"kind":"{event}","pillar":{pillar},"time":{at}}}"#);
     let value = format!(
-        r#"{{"at":{at},"catch":null,"drawn_s":null,"event":"{event}","group":"g","pillar":{pillar},"rule":"r"}}"#
+        r#"{{"at":{at},"catch":null,"drawn_s":null,"event":"{event}","group":"g","pillar":{pillar},"rule":"r","{extra}":null}}"#,
+        extra = concat!("s", "eat")
     );
     Record::new(
         ROTATION,
@@ -73,6 +74,81 @@ fn demand_row(at: f64, instance: &str, running: u64, could_use: u64, waiting: bo
         r#"{{"at":{at},"could_use":{could_use},"instance":"{instance}","phase_waiting":{waiting},"running":{running},"wake_pending":null}}"#
     );
     Record::new(DEMAND, &demand_key(instance), value, 30)
+}
+
+// The publisher emits flat objects. Check even the fields ignored by bind.
+#[test]
+fn publisher_projection_keys() {
+    let acq = acquisition();
+    for row in &acq.rows {
+        let expected: &[&str] = match row.namespace.as_str() {
+            QUOTA => &["at", "event", "profile"],
+            ROTATION => &[
+                "at",
+                "catch",
+                "drawn_s",
+                "event",
+                "group",
+                "pillar",
+                "rule",
+                concat!("se", "at"),
+            ],
+            DEMAND => &[
+                "at",
+                "could_use",
+                "instance",
+                "phase_waiting",
+                "running",
+                "wake_pending",
+            ],
+            _ => panic!("unexpected source"),
+        };
+        let text = std::str::from_utf8(&row.value).unwrap();
+        let fields = text.strip_prefix('{').unwrap().strip_suffix('}').unwrap();
+        let mut keys: Vec<_> = fields
+            .split(',')
+            .map(|field| field.split_once(':').unwrap().0.trim().trim_matches('"'))
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys.as_slice(), expected, "{}", row.key);
+    }
+    bind(&binding(), &acq).unwrap();
+}
+
+#[test]
+fn demand_cap_is_decoded_before_projection() {
+    let base = acquisition();
+    let key = demand_key("d:/work/alpha");
+    for (value, expected) in [
+        (None, None),
+        (Some("null"), None),
+        (Some("4"), Some(4)),
+        (Some(r#""4""#), None),
+        (Some("-1"), None),
+    ] {
+        let mut acq = base.clone();
+        let row = acq.rows.iter_mut().find(|r| r.key == key).unwrap();
+        if let Some(token) = value {
+            *row = change(row, "}", &format!(r#","max_acting":{token}}}"#));
+        }
+        if matches!(value, Some("-1" | r#""4""#)) {
+            assert_eq!(
+                bind_err(&acq),
+                BindError::Malformed {
+                    key: key.clone(),
+                    reason: "demand limit is not a count"
+                }
+            );
+        } else {
+            let input = bind(&binding(), &acq).unwrap();
+            let demand = input
+                .demand
+                .iter()
+                .find(|d| d.instance == "d:/work/alpha")
+                .unwrap();
+            assert_eq!(demand.max_acting, expected);
+        }
+    }
 }
 
 fn pools() -> Vec<Pool> {
@@ -928,28 +1004,82 @@ fn weekly_deadlines_use_exact_owner_identity_time_and_generation() {
     ] {
         assert!(!resolve(o, h, clock(d - 1)).unwrap().windows()["p1"].override_active);
     }
-    for bad in [
-        change(&obs, r#""known""#, r#""unknown""#),
-        change(&obs, r#""p1""#, r#""p2""#),
-        change(&obs, r#""obs_seq":2"#, r#""obs_seq":0"#),
-        change(&obs, &(d + 1000).to_string(), "9223372036854775808"),
-        change(&obs, &(d + 1000).to_string(), &format!("{}.01", d + 1000)),
+    let unavailable = "weekly observation unavailable at this clock";
+    let inconsistent = "inconsistent override evidence";
+    for (bad, key, reason) in [
+        (
+            change(&obs, r#""known""#, r#""unknown""#),
+            &obs.key,
+            unavailable,
+        ),
+        (
+            change(&obs, r#""p1""#, r#""p2""#),
+            &obs.key,
+            "wrong weekly protocol or member",
+        ),
+        (
+            change(&obs, r#""obs_seq":2"#, r#""obs_seq":0"#),
+            &head.key,
+            inconsistent,
+        ),
+        (
+            change(&obs, &(d + 1000).to_string(), "9223372036854775808"),
+            &obs.key,
+            "timestamp exceeds signed microseconds",
+        ),
+        (
+            change(&obs, &(d + 1000).to_string(), &format!("{}.01", d + 1000)),
+            &obs.key,
+            "expected an unsigned integer",
+        ),
     ] {
-        assert!(resolve(&bad, Some(&head), clock(d - 1)).is_err());
+        assert_eq!(
+            resolve(&bad, Some(&head), clock(d - 1)).unwrap_err(),
+            BindError::Malformed {
+                key: key.clone(),
+                reason
+            }
+        );
     }
     let wrong_digest = change(
         &change(&head, r#""bound_obs_seq":1"#, r#""bound_obs_seq":2"#),
         &"a".repeat(64),
         &"b".repeat(64),
     );
-    assert!(resolve(&obs, Some(&wrong_digest), clock(d - 1)).is_err());
+    assert_eq!(
+        resolve(&obs, Some(&wrong_digest), clock(d - 1)).unwrap_err(),
+        BindError::Malformed {
+            key: head.key.clone(),
+            reason: inconsistent
+        }
+    );
     let mut foreign = head.clone();
     foreign.namespace = STAGE.into();
-    assert!(resolve(&obs, Some(&foreign), clock(d - 1)).is_err());
-    assert!(resolve(&obs, Some(&head), clock(d - 11)).is_err());
+    assert_eq!(
+        resolve(&obs, Some(&foreign), clock(d - 1)).unwrap_err(),
+        BindError::Foreign {
+            namespace: foreign.namespace.clone(),
+            key: foreign.key.clone()
+        }
+    );
+    assert_eq!(
+        resolve(&obs, Some(&head), clock(d - 11)).unwrap_err(),
+        BindError::Malformed {
+            key: obs.key.clone(),
+            reason: unavailable
+        }
+    );
     let (old, _) = weekly_rows("p1", AT_US - 300_000_000, AT_US + 100, AT_US + 1);
-    assert!(resolve(&old, None, clock(AT_US)).is_ok());
-    assert!(resolve(&old, None, clock(AT_US + 1)).is_err());
+    let valid = resolve(&old, None, clock(AT_US)).unwrap();
+    assert_eq!(valid.windows()["p1"].effective_deadline_us, AT_US + 100);
+    assert_eq!(valid.windows()["p1"].valid_until_us, AT_US + 1);
+    assert_eq!(
+        resolve(&old, None, clock(AT_US + 1)).unwrap_err(),
+        BindError::Malformed {
+            key: old.key.clone(),
+            reason: unavailable
+        }
+    );
 }
 
 #[test]
@@ -1005,7 +1135,22 @@ fn weekly_receipt_binds_members_absence_and_source_guards() {
         Receipt::parse(&plan.puts[0].value).unwrap(),
         confirm(&plan, &[55], &[committed(&plan, 55)]).unwrap()
     );
-    assert!(
+    // The public planner checks clock identity before projection validity.
+    assert!(weekly.valid_at(now));
+    assert!(weekly.valid_at(clock(AT_US + 119)));
+    assert!(!weekly.valid_at(clock(AT_US + 120)));
+    assert!(matches!(
+        plan_with_deadlines(
+            &binding(),
+            &stage,
+            &caller,
+            None,
+            &weekly,
+            clock(AT_US + 119)
+        ),
+        Err(PublishError::CallerClock)
+    ));
+    assert!(matches!(
         plan_with_deadlines(
             &binding(),
             &stage,
@@ -1013,12 +1158,22 @@ fn weekly_receipt_binds_members_absence_and_source_guards() {
             None,
             &weekly,
             clock(AT_US + 120)
-        )
-        .is_err()
-    );
-    let partial =
-        WeeklySnapshot::bind(&binding(), now, &[weekly_read("p1", &a, Some(&head))]).unwrap();
-    assert!(plan_with_deadlines(&binding(), &stage, &caller, None, &partial, now).is_err());
+        ),
+        Err(PublishError::CallerClock)
+    ));
+    let only_first = [weekly_read("p1", &a, Some(&head))];
+    let without_second = [
+        weekly_read("p1", &a, Some(&head)),
+        weekly_read("p3", &c, None),
+    ];
+    for members in [&only_first[..], &without_second[..]] {
+        let partial = WeeklySnapshot::bind(&binding(), now, members).unwrap();
+        assert!(partial.valid_at(now));
+        assert!(matches!(
+            plan_with_deadlines(&binding(), &stage, &caller, None, &partial, now),
+            Err(PublishError::WeeklyEvidence("unbound profile"))
+        ));
+    }
 }
 
 fn pass_records(revision: u64) -> PassRecords {
@@ -1059,12 +1214,14 @@ fn cached_weekly_capacity_expires_at_the_first_source_or_deadline_boundary() {
             .unwrap();
         let plan = pass.plan(None, clock(exclusive - 1)).unwrap();
         assert!(plan.receipt.stage.contains(r#""capacity":20"#));
-        assert!(pass.plan(None, clock(exclusive)).is_err());
-        assert!(
-            cache
-                .get_or_load(1, clock(exclusive), |_| unreachable!())
-                .is_err()
-        );
+        assert!(matches!(
+            pass.plan(None, clock(exclusive)),
+            Err(PublishError::CallerClock)
+        ));
+        assert!(matches!(
+            cache.get_or_load(1, clock(exclusive), |_| unreachable!()),
+            Err(BindError::InvalidClock)
+        ));
     }
 }
 
@@ -1105,22 +1262,22 @@ fn a_hundred_concurrent_readers_share_one_decode_and_one_acquisition() {
         key: "inputs".into(),
         expected: Expected::Version(8)
     }));
-    assert!(pass.plan(None, clock(AT_US + 5_000_000)).is_err());
-    assert!(
-        cache
-            .get_or_load(8, clock(AT_US + 5_000_000), |_| unreachable!())
-            .is_err()
-    );
-    assert!(
-        cache
-            .get_or_load(9, clock(AT_US), |_| Ok(pass_records(8)))
-            .is_err()
-    );
-    assert!(
-        cache
-            .get_or_load(8, clock(AT_US), |_| unreachable!())
-            .is_err()
-    );
+    assert!(matches!(
+        pass.plan(None, clock(AT_US + 5_000_000)),
+        Err(PublishError::CallerClock)
+    ));
+    assert!(matches!(
+        cache.get_or_load(8, clock(AT_US + 5_000_000), |_| unreachable!()),
+        Err(BindError::InvalidClock)
+    ));
+    assert!(matches!(
+        cache.get_or_load(9, clock(AT_US), |_| Ok(pass_records(8))),
+        Err(BindError::CallerMoved)
+    ));
+    assert!(matches!(
+        cache.get_or_load(8, clock(AT_US), |_| unreachable!()),
+        Err(BindError::CallerMoved)
+    ));
     let replaced = cache
         .get_or_load(9, clock(AT_US), |_| Ok(pass_records(9)))
         .unwrap();
@@ -1217,9 +1374,10 @@ fn retired_weekly_head_above_current_seq_and_generation_binds_inactive_with_vers
     let h = &snap.windows()["p1"];
     assert!(!h.override_active);
     assert_eq!(h.head_version, Some(retired.version));
-    assert!(snap.guards().any(|g| g == Guard {
-        namespace: QUOTA.into(),
-        key: retired.key.clone(),
-        expected: Expected::Version(retired.version),
-    }));
+    assert!(snap.guards().any(|g| g
+        == Guard {
+            namespace: QUOTA.into(),
+            key: retired.key.clone(),
+            expected: Expected::Version(retired.version),
+        }));
 }

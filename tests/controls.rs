@@ -506,7 +506,10 @@ fn stopped_unknown_absent_and_parent_chains_are_distinct() {
     for key in ["unknown", "absent", "running", "grandchild"] {
         assert_eq!(out.get(key).map(String::as_str), Some("parent"));
     }
-    assert_ne!(StopObservation::Unknown, StopObservation::Absent);
+    let running = ["running".to_owned()];
+    for roots in [BTreeMap::new(), BTreeMap::from([("running".into(), None)])] {
+        assert!(slot_holders(&running, &roots, &listed, &observations).is_empty());
+    }
     let empty = slot_holders(&["child".into()], &parents, &listed, &BTreeMap::new());
     assert_eq!(empty.get("child").map(String::as_str), Some("parent"));
 }
@@ -514,7 +517,21 @@ fn stopped_unknown_absent_and_parent_chains_are_distinct() {
 #[test]
 fn negative_zero_parts_and_credits_preserve_lexical_tie_breaking() {
     let e = Allocator::new(3).unwrap();
-    // With a zero-part tie broken lexically under legacy mode (spare slot goes to "a", not "b").
+    // One spare, with equal scores. Vary sign and input position independently.
+    for z in [0.0, -0.0] {
+        for reversed in [false, true] {
+            let mut parts = p(&[("a", z), ("b", 0.0), ("c", 0.5), ("d", 0.5)]);
+            let mut credits = p(&[("a", z), ("b", 0.0), ("c", -0.5), ("d", -0.5)]);
+            if reversed {
+                parts.swap(0, 1);
+                credits.swap(0, 1);
+            }
+            let result = allocate(e, &parts, &credits);
+            assert_eq!(total(&result), 1);
+            assert_eq!(at(&result, "a"), 1, "zero={z:?}, reversed={reversed}");
+        }
+    }
+    // Retain the integer cases with no spare.
     let pos = e
         .whole_slots(
             Some(&p(&[("a", 0.0), ("b", 0.0), ("c", 1.0)])),
@@ -533,7 +550,7 @@ fn negative_zero_parts_and_credits_preserve_lexical_tie_breaking() {
         .unwrap();
     assert_eq!(neg, pos);
 
-    // Direct zero-weight comparison with minimum forcing a spare slot onto the lexical winner.
+    // Zero weights with an explicit minimum.
     let pos_min = e
         .whole_slots(
             Some(&p(&[("a", 0.0), ("b", 0.0), ("c", 2.0)])),
@@ -560,7 +577,7 @@ fn negative_zero_parts_and_credits_preserve_lexical_tie_breaking() {
 }
 
 #[test]
-fn large_bucket_count_allocates_in_n_log_n() {
+fn large_bucket_passes_conserve_budget_and_minima() {
     let e = Allocator::new(5).unwrap();
     let n = 10_000usize;
     let parts: Parts = (0..n).map(|i| (format!("k{i:05}"), 0.25)).collect();
@@ -572,4 +589,8 @@ fn large_bucket_count_allocates_in_n_log_n() {
         .whole_slots(Some(&parts), &first.credit, &mins, &order)
         .unwrap();
     assert_eq!(total(&second), (n as u64) / 4);
+    let slots: BTreeMap<_, _> = second.slots.unwrap().into_iter().collect();
+    for (key, minimum) in mins {
+        assert_eq!(slots.get(&key), Some(&minimum), "{key}");
+    }
 }

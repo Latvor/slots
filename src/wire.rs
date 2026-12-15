@@ -10,8 +10,8 @@ pub const SOURCE_WINDOW_PROTOCOL: &str = "native-source-window/v1";
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
 /// Most rows any one source may contribute to a bind.
 pub const MAX_ROWS: usize = 4096;
-/// Longest namespace Membus v2 publishers here accept.
-pub const MAX_NAMESPACE_BYTES: usize = 1000;
+/// Maximum UTF-8 byte length of a namespace in the Membus v2 protocol.
+pub const MAX_NAMESPACE_BYTES: usize = 256;
 
 /// One Membus v2 record exactly as the host read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
