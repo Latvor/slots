@@ -1879,3 +1879,176 @@ fn current_confirmation_needs_the_resident_version_and_bytes() {
     assert_eq!(replay, lost);
     assert_eq!(m.bus.seq, before + 1, "only the rewrite was written");
 }
+
+// ------------------------------------------------------------------- job bound
+
+/// Grant fence of a job in the job-bound fixture.
+fn bound_fence(id: u64) -> u64 {
+    1_796_159_500 + id
+}
+
+/// One opted-in job is dispatched, granted, handed off and released, then
+/// settled the way a scheduler that only ever puts rows settles it: the ticket
+/// alone is rewritten, under each terminal state in turn. The launch row keeps
+/// the grant's bytes and the custody row stays, so the job's complete group
+/// remains in every later acquisition.
+fn settled_job(m: &mut Model, id: u64) {
+    m.dispatch(id, Some(AGENT_A), &build_uses());
+    m.grant(id, 1, bound_fence(id));
+    assert!(m.hand_off(id, 1_796_160_005));
+    assert_eq!(m.release(id, 1_796_160_010, None), Outcome::Released);
+    m.tickets.get_mut(&id).unwrap().state = TERMINAL[id as usize % TERMINAL.len()];
+    m.write_ticket(id);
+}
+
+/// Host-attested census of the given running jobs.
+fn census_of(ids: &[u64]) -> RunningCensus {
+    RunningCensus {
+        count: ids.len() as u64,
+        keys_digest: running_keys_digest(ids.iter().map(|id| format!("ticket/{id}"))),
+    }
+}
+
+/// Both accounting entry points over one acquisition; they must agree.
+fn account_both(m: &Model, census: &RunningCensus) -> Result<GrantSnapshot, GrantError> {
+    let acquisition = m.acquire(AT);
+    let plain = account(&binding(), &acquisition);
+    let censused = account_with_running_census(&binding(), &acquisition, census);
+    assert_eq!(plain, censused, "both accounting entry points agree");
+    plain
+}
+
+/// Both entry points accept `MAX_JOBS` distinct jobs read with all `rows`, each
+/// counted once in the given phases whatever it occupies. Every settled job is
+/// read with its custody row and with its grant's launch row, which settlement
+/// left unchanged.
+fn accepted_at_bound(
+    m: &Model,
+    census: &RunningCensus,
+    rows: u64,
+    phases: &[(Phase, usize)],
+) -> GrantSnapshot {
+    assert_eq!(
+        m.acquire(AT).rows.len() as u64,
+        rows,
+        "the read hides no row"
+    );
+    let snap = account_both(m, census).unwrap();
+    let a = &snap.accounting;
+    check_invariants(a);
+    assert_eq!(a.rows, rows);
+    assert_eq!(a.jobs.len(), MAX_JOBS);
+    let mut counted: BTreeMap<Phase, usize> = BTreeMap::new();
+    for j in &a.jobs {
+        *counted.entry(j.phase).or_default() += 1;
+    }
+    assert_eq!(counted, phases.iter().copied().collect::<BTreeMap<_, _>>());
+    assert_eq!(a.agents.occupied_agent_slots, 0);
+    assert_eq!(a.agents.free, 1);
+    for j in a.jobs.iter().filter(|j| j.phase == Phase::Settled) {
+        assert_eq!((j.generation, j.fence), (Some(1), Some(bound_fence(j.job))));
+        assert!(j.handoff.is_some() && j.versions.custody.is_some());
+        assert_eq!(j.releases, 1);
+        let launch = m.bus.get(SCHED, &format!("launch/{}", j.job)).unwrap();
+        assert_eq!(j.versions.launch, Some(launch.version));
+        assert!(
+            String::from_utf8(launch.value)
+                .unwrap()
+                .contains(r#""state":"running""#),
+            "settlement left job {} with its grant's launch row",
+            j.job
+        );
+    }
+    snap
+}
+
+/// Rewriting an existing ticket at the bound adds no job. The read returns only
+/// its new version, both entry points still accept, and the accounting digest
+/// changes while no job changes phase.
+fn rewrite_at_bound(m: &mut Model, census: &RunningCensus, before: &GrantSnapshot, id: u64) {
+    let key = format!("ticket/{id}");
+    let old = m.bus.get(SCHED, &key).unwrap();
+    m.write_ticket(id);
+    let new = m.bus.get(SCHED, &key).unwrap();
+    assert_eq!(new.value, old.value, "the same ticket bytes");
+    assert!(new.version > old.version);
+    let after = account_both(m, census).unwrap();
+    let (b, a) = (&before.accounting, &after.accounting);
+    check_invariants(a);
+    assert_eq!(a.jobs.len(), MAX_JOBS);
+    assert_eq!(a.rows, b.rows, "one version per key");
+    assert_eq!(b.job(id).unwrap().versions.ticket, old.version);
+    assert_eq!(a.job(id).unwrap().versions.ticket, new.version);
+    assert_ne!(a.rows_digest, b.rows_digest);
+    assert_ne!(a.digest(), b.digest());
+    let standing = |x: &Accounting| -> Vec<(u64, Phase, Option<u64>)> {
+        x.jobs
+            .iter()
+            .map(|j| (j.job, j.phase, j.generation))
+            .collect()
+    };
+    assert_eq!(standing(a), standing(b), "no job changes phase");
+    assert!(changes(Some(b), a).is_empty());
+}
+
+/// One more distinct settled job, read with its complete group, refuses
+/// through both entry points.
+fn refused_past_bound(m: &mut Model, census: &RunningCensus, id: u64) {
+    let rows = m.acquire(AT).rows.len();
+    settled_job(m, id);
+    assert_eq!(m.tickets.len(), MAX_JOBS + 1);
+    assert_eq!(m.acquire(AT).rows.len(), rows + 3);
+    assert_eq!(
+        account_both(m, census).unwrap_err(),
+        GrantError::TooManyJobs
+    );
+}
+
+/// A scheduler that only ever puts rows keeps each settled job's ticket, launch
+/// and custody rows, so settled jobs count toward the acquisition's job bound
+/// as running work does. Both accounting entry points accept `MAX_JOBS`
+/// distinct jobs whatever their phase or occupancy and refuse one more settled
+/// job with `TooManyJobs`. Rewriting a ticket at the bound changes the
+/// accounting digest and no phase. This pins the current bound only: it does
+/// not decide whether a terminal group may leave the acquisition.
+#[test]
+fn max_jobs_counts_distinct_jobs_whatever_their_phase_or_occupancy() {
+    assert_eq!(MAX_JOBS, 4096);
+    let max = MAX_JOBS as u64;
+
+    // Every job settled: no agent slot is occupied.
+    let mut m = Model::new(1);
+    for id in 1..=max {
+        settled_job(&mut m, id);
+    }
+    let census = census_of(&[]);
+    let settled = accepted_at_bound(&m, &census, 3 * max, &[(Phase::Settled, MAX_JOBS)]);
+    rewrite_at_bound(&mut m, &census, &settled, 1);
+    refused_past_bound(&mut m, &census, max + 1);
+
+    // Settled jobs beside one released and one waiting job.
+    let (released, waiting) = (max - 1, max);
+    let mut m = Model::new(1);
+    for id in 1..released {
+        settled_job(&mut m, id);
+    }
+    m.dispatch(released, Some(AGENT_B), &build_uses());
+    m.grant(released, 1, bound_fence(released));
+    assert!(m.hand_off(released, 1_796_160_005));
+    assert_eq!(m.release(released, 1_796_160_010, None), Outcome::Released);
+    m.dispatch(waiting, Some(AGENT_B), &build_uses());
+    let census = census_of(&[released]);
+    let mixed = accepted_at_bound(
+        &m,
+        &census,
+        3 * (max - 2) + 3 + 2,
+        &[
+            (Phase::Released, 1),
+            (Phase::Waiting, 1),
+            (Phase::Settled, MAX_JOBS - 2),
+        ],
+    );
+    assert_eq!(mixed.accounting.retained_compute_grants, 1);
+    rewrite_at_bound(&mut m, &census, &mixed, released);
+    refused_past_bound(&mut m, &census, max + 1);
+}
