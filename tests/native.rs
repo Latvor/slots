@@ -4149,3 +4149,203 @@ fn weekly_readback_distinguishes_which_member_expires_first() {
         );
     }
 }
+
+// Two members expire together. Complementary partial retries at one revision,
+// in either read or retry order, never combine into a pass. Only a complete
+// fresh read recovers, until a corrected observation ages out at AT_US + 3 or
+// the armed deadline at AT_US + 120 wins.
+#[test]
+fn simultaneous_weekly_expiry_requires_one_complete_fresh_retry() {
+    let b = binding();
+    let last = clock(AT_US);
+    let stale = Clock::new(AT_US, AT_US + 1).unwrap();
+    let oldest = AT_US - 300_000_000;
+    let reset = AT_US + 500;
+    let deadline = AT_US + 120;
+    let (a, head) = weekly_rows("p1", oldest, reset, deadline);
+    let mut z = weekly_rows("p2", oldest, reset, reset).0;
+    z.version = 21;
+    let mut fresh_a = weekly_rows("p1", AT_US, reset, reset).0;
+    fresh_a.version = 31;
+    for (seen, cutoff) in [(oldest + 2, AT_US + 3), (AT_US, deadline)] {
+        let mut fresh_z = weekly_rows("p2", seen, reset, reset).0;
+        fresh_z.version = 32;
+        for (reverse, swap) in [(false, false), (false, true), (true, false), (true, true)] {
+            let cache = PassCache::new(b.clone(), "inputs").unwrap();
+            let load = |revision, time: Clock, left: &Record, right: &Record| {
+                cache.get_or_load(revision, time, |binding| {
+                    let mut reads = [
+                        weekly_read("p1", left, Some(&head)),
+                        weekly_read("p2", right, None),
+                    ];
+                    if reverse {
+                        reads.reverse();
+                    }
+                    let mut r = pass_records(revision);
+                    r.clock = time;
+                    r.stage = acquisition_at(time.stage_seconds());
+                    r.stage.pools.truncate(1);
+                    r.caller = caller_at(time.stage_seconds());
+                    r.weekly = Some(WeeklySnapshot::bind(binding, time, &reads)?);
+                    Ok(r)
+                })
+            };
+            let old = load(500, last, &a, &z).unwrap();
+            for profile in ["p1", "p2"] {
+                assert_eq!(
+                    old.weekly.as_ref().unwrap().windows()[profile].valid_until_us,
+                    AT_US + 1
+                );
+            }
+            old.plan(None, last).unwrap();
+            assert_eq!(old.plan(None, stale), Err(PublishError::CallerClock));
+            assert_eq!(
+                cache
+                    .get_or_load(500, stale, |_| unreachable!())
+                    .unwrap_err(),
+                BindError::InvalidClock
+            );
+            let mut partials = [(&fresh_a, &z, &z), (&a, &fresh_z, &a)];
+            if swap {
+                partials.reverse();
+            }
+            for (left, right, missing) in partials {
+                assert_eq!(
+                    load(501, stale, left, right).unwrap_err(),
+                    BindError::Malformed {
+                        key: missing.key.clone(),
+                        reason: "weekly observation unavailable at this clock"
+                    }
+                );
+                for t in [last, stale] {
+                    assert_eq!(old.plan(None, t), Err(PublishError::PassReplaced));
+                    assert_eq!(
+                        cache.get_or_load(500, t, |_| unreachable!()).unwrap_err(),
+                        BindError::CallerMoved
+                    );
+                }
+            }
+            let retry = load(501, stale, &fresh_a, &fresh_z).unwrap();
+            let end = clock(cutoff - 1);
+            let hit = cache.get_or_load(501, end, |_| unreachable!()).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&retry, &hit));
+            let plan = hit.plan(None, end).unwrap();
+            for row in [&fresh_a, &fresh_z, &head] {
+                assert!(plan.guards.contains(&Guard {
+                    namespace: QUOTA.into(),
+                    key: row.key.clone(),
+                    expected: Expected::Version(row.version)
+                }));
+            }
+            assert!(plan.guards.contains(&Guard {
+                namespace: STAGE.into(),
+                key: "inputs".into(),
+                expected: Expected::Version(501)
+            }));
+            assert_eq!(
+                retry.plan(None, clock(cutoff)),
+                Err(PublishError::CallerClock)
+            );
+            assert_eq!(
+                cache
+                    .get_or_load(501, clock(cutoff), |_| unreachable!())
+                    .unwrap_err(),
+                BindError::InvalidClock
+            );
+        }
+    }
+}
+
+// After complementary partial failures, a complete retry binds each adjacent
+// version at 2^53 to its own member while a third member's armed deadline still
+// bounds the pass. Exchanging the versions keeps distinct receipts, so each
+// plan confirms only its own readback.
+#[test]
+fn weekly_retry_binds_adjacent_versions_to_their_own_members() {
+    let now = clock(AT_US);
+    let reset = AT_US + 500;
+    let deadline = AT_US + 120;
+    let (peer, head) = weekly_rows("p3", AT_US, reset, deadline);
+    let observed = |profile, seen, version| {
+        let mut row = weekly_rows(profile, seen, reset, reset).0;
+        row.version = version;
+        row
+    };
+    let old_a = observed("p1", AT_US - 300_000_001, 11);
+    let old_b = observed("p2", AT_US - 300_000_001, 11);
+    let recover = |first, second| {
+        let cache = PassCache::new(binding(), "inputs").unwrap();
+        let load = |a: &Record, b: &Record| {
+            cache.get_or_load(501, now, |binding| {
+                let mut r = pass_records(501);
+                r.weekly = Some(WeeklySnapshot::bind(
+                    binding,
+                    now,
+                    &[
+                        weekly_read("p2", b, None),
+                        weekly_read("p3", &peer, Some(&head)),
+                        weekly_read("p1", a, None),
+                    ],
+                )?);
+                Ok(r)
+            })
+        };
+        for (result, stale) in [
+            (load(&observed("p1", AT_US, 31), &old_b), &old_b),
+            (load(&old_a, &observed("p2", AT_US, 32)), &old_a),
+        ] {
+            assert_eq!(
+                result.unwrap_err(),
+                BindError::Malformed {
+                    key: stale.key.clone(),
+                    reason: "weekly observation unavailable at this clock",
+                }
+            );
+        }
+        let a = observed("p1", AT_US, first);
+        let b = observed("p2", AT_US, second);
+        let pass = load(&a, &b).unwrap();
+        let plan = pass.plan(None, clock(deadline - 1)).unwrap();
+        for (profile, row) in [("p1", &a), ("p2", &b), ("p3", &peer)] {
+            let member = member_key("backend", profile).unwrap();
+            let pair = format!(
+                r#""member":"{member}","observation_version":{},"#,
+                row.version
+            );
+            assert!(plan.receipt.stage.contains(&pair));
+        }
+        for row in [&a, &b, &peer, &head] {
+            assert!(plan.guards.contains(&Guard {
+                namespace: QUOTA.into(),
+                key: row.key.clone(),
+                expected: Expected::Version(row.version)
+            }));
+        }
+        assert_eq!(
+            pass.plan(None, clock(deadline)),
+            Err(PublishError::CallerClock)
+        );
+        assert_eq!(
+            cache
+                .get_or_load(501, clock(deadline), |_| unreachable!())
+                .unwrap_err(),
+            BindError::InvalidClock
+        );
+        assert_eq!(
+            confirm(&plan, &[502], &[committed(&plan, 502)]).unwrap(),
+            plan.receipt
+        );
+        plan
+    };
+    // These adjacent versions compare equal after a binary64 conversion.
+    let v = 1_u64 << 53;
+    let (left, right) = (recover(v, v + 1), recover(v + 1, v));
+    assert_ne!(left.receipt.digest, right.receipt.digest);
+    assert_ne!(left.receipt.caller_digest, right.receipt.caller_digest);
+    for (own, other) in [(&left, &right), (&right, &left)] {
+        assert_eq!(
+            confirm(own, &[502], &[committed(other, 502)]),
+            Err(PublishError::ReadbackMismatch(RECEIPT_KEY.into()))
+        );
+    }
+}
