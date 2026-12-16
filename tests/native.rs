@@ -2660,3 +2660,140 @@ fn expired_demand_still_requires_exact_quantities_and_limit() {
         }
     }
 }
+
+// The pass records with the first demand row, the current alpha row, replaced.
+fn pass_with_demand(revision: u64, row: Record) -> PassRecords {
+    let mut records = pass_records(revision);
+    *records
+        .stage
+        .rows
+        .iter_mut()
+        .find(|r| r.namespace == DEMAND)
+        .unwrap() = row;
+    records
+}
+
+fn expired_demand_row(instance: &str) -> Record {
+    demand_row(AT - stage::DEMAND_HORIZON_S - 1.0, instance, 2, 5, false)
+}
+
+// Cache `previous` at revision 1, advance to revision 2 with the refused `bad`
+// row, then retry revision 2 with the expired `valid` row. The clock stays
+// fixed inside the old pass's lifetime, so only the advancing revision retires
+// it. Returns the plans of the old pass and of the corrected retry.
+fn retry_after_invalid_expired_demand(
+    previous: PassRecords,
+    bad: Record,
+    expected: BindError,
+    valid: Record,
+) -> (Plan, Plan) {
+    let case = String::from_utf8_lossy(&bad.value).into_owned();
+    let cache = PassCache::new(binding(), "inputs").unwrap();
+    let now = clock(AT_US);
+    let old = cache.get_or_load(1, now, |_| Ok(previous)).unwrap();
+    let before = old.plan(None, now).unwrap();
+    let failed = cache.get_or_load(2, now, |_| {
+        // The old pass is retired before the replacement loader returns.
+        assert_eq!(old.plan(None, now).unwrap_err(), PublishError::PassReplaced);
+        Ok(pass_with_demand(2, bad))
+    });
+    assert_eq!(failed.err(), Some(expected), "{case}");
+    let retired = || {
+        assert_eq!(old.plan(None, now).unwrap_err(), PublishError::PassReplaced);
+        assert_eq!(
+            cache.get_or_load(1, now, |_| unreachable!()).unwrap_err(),
+            BindError::CallerMoved
+        );
+    };
+    retired();
+
+    let corrected = pass_with_demand(2, valid);
+    let canonical = produce(&binding(), &corrected.stage).unwrap().canonical();
+    let retry = cache.get_or_load(2, now, |_| Ok(corrected)).unwrap();
+    let after = retry.plan(None, now).unwrap();
+    assert_eq!(retry.stage.dropped, 1, "{case}");
+    assert_eq!(after.receipt.stage, canonical);
+    let mut guards = before.guards.clone();
+    let revision = guards
+        .iter_mut()
+        .find(|g| g.namespace == STAGE && g.key == "inputs")
+        .unwrap();
+    assert_eq!(revision.expected, Expected::Version(1));
+    revision.expected = Expected::Version(2);
+    assert_eq!(after.guards, guards, "{case}");
+    let hit = cache.get_or_load(2, now, |_| unreachable!()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&retry, &hit));
+    retired();
+    (before, after)
+}
+
+// Identity is checked before expiry on an advancing refresh too. An
+// unnormalized or mismatched instance retires the cached pass, and the
+// corrected expired row drops the current alpha row from the receipt.
+#[test]
+fn invalid_expired_demand_identity_retires_the_cached_pass_until_corrected_retry() {
+    let valid = expired_demand_row("alpha");
+    for (instance, reason) in [
+        ("Alpha", "demand instance is not normalized"),
+        ("other", "demand key differs from the instance digest"),
+    ] {
+        let expected = BindError::KeyMismatch {
+            key: valid.key.clone(),
+            reason,
+        };
+        let bad = change(&valid, "alpha", instance);
+        let (before, after) =
+            retry_after_invalid_expired_demand(pass_records(1), bad, expected, valid.clone());
+        assert_ne!(before.puts, after.puts, "{instance}");
+    }
+}
+
+// Expiry never excuses an inexact count on an advancing refresh: running
+// underflow, could_use rounded while not selected, and max_acting above 2^53.
+#[test]
+fn invalid_expired_demand_quantity_retires_the_cached_pass_until_corrected_retry() {
+    let valid = change(&expired_demand_row("alpha"), "}", r#","max_acting":3}"#);
+    let quantity = "demand quantity is not a count";
+    for (from, to, reason) in [
+        (r#""running":2"#, r#""running":1e-400"#, quantity),
+        (
+            r#""could_use":5"#,
+            r#""could_use":5.0000000000000001"#,
+            quantity,
+        ),
+        (
+            r#""max_acting":3"#,
+            r#""max_acting":9007199254740993.0"#,
+            "demand limit is not a count",
+        ),
+    ] {
+        let expected = BindError::Malformed {
+            key: valid.key.clone(),
+            reason,
+        };
+        let bad = change(&valid, from, to);
+        let (before, after) =
+            retry_after_invalid_expired_demand(pass_records(1), bad, expected, valid.clone());
+        assert_ne!(before.puts, after.puts, "{to}");
+    }
+}
+
+// Expired rows can differ without changing the stage receipt. When only the
+// filtered identity changes, the retry plans equal puts and its guards differ
+// from the old pass in exactly the revision guard, which retires the old pass.
+#[test]
+fn failed_refresh_retires_the_old_pass_even_when_retry_puts_are_identical() {
+    let valid = expired_demand_row("second");
+    let bad = change(
+        &valid,
+        r#""could_use":5"#,
+        r#""could_use":5.0000000000000001"#,
+    );
+    let expected = BindError::Malformed {
+        key: demand_key("second"),
+        reason: "demand quantity is not a count",
+    };
+    let previous = pass_with_demand(1, expired_demand_row("first"));
+    let (before, after) = retry_after_invalid_expired_demand(previous, bad, expected, valid);
+    assert_eq!(before.puts, after.puts);
+}
