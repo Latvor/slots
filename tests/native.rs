@@ -2546,3 +2546,117 @@ fn direct_same_count_demand_replacement_depends_on_coverage_version() {
         }
     }
 }
+
+// Demand coverage counts every resident row, current or expired. Binding keeps a
+// valid expired row with all of its counts; the stage drops it only afterwards.
+#[test]
+fn expired_demand_counts_toward_coverage_before_filtering() {
+    let b = binding();
+    let current = produce(&b, &acquisition()).unwrap();
+    let at = AT - stage::DEMAND_HORIZON_S - 1.0;
+    for waiting in [false, true] {
+        let mut a = acquisition();
+        let expired = demand_row(at, "expired", 2, 5, waiting);
+        a.rows.push(change(&expired, "}", r#","max_acting":3}"#));
+        let current_only = BindError::RowCount {
+            source: Source::Demand.name().into(),
+            attested: 2,
+            found: 3,
+        };
+        assert_eq!(bind_err(&a), current_only, "waiting={waiting}");
+        assert_eq!(produce(&b, &a).unwrap_err(), current_only);
+
+        let marker = a.before.iter_mut().find(|r| r.namespace == DEMAND).unwrap();
+        *marker = coverage(Source::Demand, AT, 3, marker.version);
+        a.after = a.before.clone();
+        let input = bind(&b, &a).unwrap();
+        assert_eq!(input.demand.len(), 3);
+        let bound = input
+            .demand
+            .iter()
+            .find(|r| r.instance == "expired")
+            .unwrap();
+        assert_eq!(
+            (
+                bound.running,
+                bound.could_use,
+                bound.max_acting,
+                bound.waiting
+            ),
+            (2, 5, Some(3), waiting)
+        );
+        assert_eq!(bound.wanted(), if waiting { 5 } else { 2 });
+        let stage = produce(&b, &a).unwrap();
+        assert_eq!(stage.demand, current.demand, "waiting={waiting}");
+        assert_eq!(stage.dropped, current.dropped + 1);
+    }
+}
+
+// Identity is checked before expiry. An unnormalized instance refuses even under
+// the key of its normalized form, and a normalized instance needs its own key.
+#[test]
+fn expired_demand_still_requires_normalized_identity_and_matching_key() {
+    let b = binding();
+    let at = AT - stage::DEMAND_HORIZON_S - 1.0;
+    for waiting in [false, true] {
+        for (instance, reason) in [
+            ("Alpha", "demand instance is not normalized"),
+            ("other", "demand key differs from the instance digest"),
+        ] {
+            let mut a = acquisition();
+            let row = a.rows.iter_mut().find(|r| r.namespace == DEMAND).unwrap();
+            *row = demand_row(at, instance, 2, 5, waiting);
+            row.key = demand_key("alpha");
+            let expected = BindError::KeyMismatch {
+                key: row.key.clone(),
+                reason,
+            };
+            assert_eq!(bind_err(&a), expected, "{instance} waiting={waiting}");
+            assert_eq!(produce(&b, &a).unwrap_err(), expected);
+        }
+    }
+}
+
+// Expiry never excuses an inexact count. Every token refused on a current row,
+// a rounded fraction, underflow of either sign or a value above 2^53, refuses an
+// expired row in each quantity, selected or not, in either waiting state.
+#[test]
+fn expired_demand_still_requires_exact_quantities_and_limit() {
+    let b = binding();
+    let at = AT - stage::DEMAND_HORIZON_S - 1.0;
+    for raw in [
+        "2.0000000000000001",
+        "0.99999999999999999",
+        "1e-400",
+        "-1e-400",
+        "1e-99999999999999999999",
+        "9007199254740993.0",
+        "9007199254740993",
+    ] {
+        for waiting in [false, true] {
+            for field in ["running", "could_use", "max_acting"] {
+                let mut a = acquisition();
+                let row = a.rows.iter_mut().find(|r| r.namespace == DEMAND).unwrap();
+                let count = |name: &str| if field == name { raw } else { "2" };
+                let json = format!(
+                    r#"{{"at":{at},"instance":"alpha","phase_waiting":{waiting},"running":{},"could_use":{},"max_acting":{}}}"#,
+                    count("running"),
+                    count("could_use"),
+                    count("max_acting")
+                );
+                *row = Record::new(DEMAND, &demand_key("alpha"), json, row.version);
+                let expected = BindError::Malformed {
+                    key: row.key.clone(),
+                    reason: if field == "max_acting" {
+                        "demand limit is not a count"
+                    } else {
+                        "demand quantity is not a count"
+                    },
+                };
+                let context = format!("{field}={raw} waiting={waiting}");
+                assert_eq!(bind_err(&a), expected, "{context}");
+                assert_eq!(produce(&b, &a).unwrap_err(), expected, "{context}");
+            }
+        }
+    }
+}
