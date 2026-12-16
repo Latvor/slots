@@ -2955,3 +2955,95 @@ fn cached_revision_is_checked_at_commit_even_when_refresh_fails() {
         );
     }
 }
+
+// A lease fences the stage receipt and never stands in for the input revision.
+// With or without one, a cached transaction is the direct plan's transaction
+// with one appended guard carrying the exact input revision, and a lease fills
+// only the lease guard array. Each lease keeps its generation at every revision.
+// A plan queued before the cache advances keeps its own revision, even beside
+// an adjacent revision that binary64 cannot separate. Only transaction bytes
+// are compared; nothing here relies on the host enforcing a guard.
+#[test]
+fn cached_transactions_carry_the_exact_input_revision_beside_any_lease() {
+    let key = "input/revision";
+    let now = clock(AT_US);
+    let target = format!(
+        r#"{{"namespace":"{STAGE}","key":[{}],"expected":"#,
+        key_bytes(key)
+    );
+    let fence = |generation: u64, token: &str| {
+        let lease = LeaseGuard {
+            namespace: STAGE.into(),
+            resource: RECEIPT_KEY.into(),
+            holder: "fixture-holder".into(),
+            generation,
+            token: token.into(),
+        };
+        let array = format!(
+            r#"{{"namespace":"fixture-stage","resource":"stage/receipt","holder":"fixture-holder","generation":{generation},"token":"{token}"}}"#
+        );
+        (Some(lease), array)
+    };
+    let fences = [(None, String::new()), fence(4, "t"), fence(17, "fixture")];
+    let seam = r#"],"lease_guards":[],"#;
+    for (prior, transition) in [
+        (None, Transition::Initial),
+        (
+            Some(committed(&planned(AT - 60.0, None).unwrap(), 500)),
+            Transition::Advance {
+                from: AT - 60.0,
+                version: 500,
+            },
+        ),
+    ] {
+        let direct = planned(AT, prior.as_ref()).unwrap().transaction(None);
+        assert_eq!(direct.matches(seam).count(), 1);
+        assert_eq!(direct.matches(&target).count(), 0);
+        let (guards, rest) = direct.split_once(seam).unwrap();
+        let check = |plan: &Plan, revision: u64| {
+            assert_eq!(plan.transition, transition);
+            let exact = format!(r#"{target}{{"Version":{revision}}}}}"#);
+            for (lease, array) in &fences {
+                let body = plan.transaction(lease.as_ref());
+                assert_eq!(
+                    body,
+                    format!(r#"{guards},{exact}],"lease_guards":[{array}],{rest}"#)
+                );
+                assert_eq!(body.matches(&target).count(), 1);
+                assert_eq!(body.matches(&exact).count(), 1);
+            }
+        };
+        let cache = PassCache::new(binding(), key).unwrap();
+        let mut queued = None;
+        for revision in [
+            501,
+            502,
+            1_u64 << 53,
+            (1_u64 << 53) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let pass = cache
+                .get_or_load(revision, now, |_| Ok(pass_records(revision)))
+                .unwrap();
+            let plan = pass.plan(prior.as_ref(), now).unwrap();
+            check(&plan, revision);
+
+            // The plan queued at the previous revision outlives its pass and
+            // still carries that revision under every lease.
+            if let Some((old, stale, previous)) = queued.replace((pass, plan.clone(), revision)) {
+                assert_eq!(
+                    old.plan(prior.as_ref(), now).unwrap_err(),
+                    PublishError::PassReplaced
+                );
+                check(&stale, previous);
+                for (lease, _) in &fences {
+                    assert_ne!(
+                        stale.transaction(lease.as_ref()),
+                        plan.transaction(lease.as_ref())
+                    );
+                }
+            }
+        }
+    }
+}
