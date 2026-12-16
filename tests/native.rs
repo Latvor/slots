@@ -3047,3 +3047,138 @@ fn cached_transactions_carry_the_exact_input_revision_beside_any_lease() {
         }
     }
 }
+
+// Weekly evidence adds an observation guard and a head guard for each member
+// to a cached transaction. Each guard keeps its own member's version and an
+// absent head stays absent, whatever order the members are read in. Source,
+// caller, receipt and input guards also occur exactly once at every revision,
+// the puts never depend on the revision, and a lease fills only the lease
+// guard array, with its exact generation. Only transaction bytes are compared;
+// nothing here relies on the host enforcing a guard.
+#[test]
+fn cached_weekly_transactions_keep_each_member_guard_and_exact_lease_generation() {
+    let now = clock(AT_US);
+    let key = "input/revision";
+    let (a, ha) = weekly_rows("p1", AT_US - 1, AT_US + 8_000_000, AT_US + 120);
+    let (mut b, mut hb) = weekly_rows("p2", AT_US - 1, AT_US + 9_000_000, AT_US + 120);
+    b.version = 21;
+    hb.version = 22;
+    assert_eq!(
+        [a.version, ha.version, b.version, hb.version],
+        [11, 12, 21, 22]
+    );
+    let markers: Vec<Record> = acquisition()
+        .before
+        .into_iter()
+        .chain(caller().before)
+        .collect();
+    assert_eq!(markers.len(), 4);
+    let advanced = committed(&planned(AT - 60.0, None).unwrap(), 500);
+    let guard = |ns: &str, k: &str, version: Option<u64>| {
+        let target = format!(
+            r#"{{"namespace":"{ns}","key":[{}],"expected":"#,
+            key_bytes(k)
+        );
+        let exact = match version {
+            Some(v) => format!(r#"{target}{{"Version":{v}}}}}"#),
+            None => format!(r#"{target}"Absent"}}"#),
+        };
+        (target, exact)
+    };
+    // Each member is (profile, observation, head, head present). Both orders
+    // are read with every combination of present and absent heads.
+    let mut cases = Vec::new();
+    for first in [false, true] {
+        let p1 = ("p1", &a, &ha, first);
+        cases.push(vec![p1]);
+        for second in [false, true] {
+            let p2 = ("p2", &b, &hb, second);
+            cases.push(vec![p1, p2]);
+            cases.push(vec![p2, p1]);
+        }
+    }
+    for members in &cases {
+        for prior in [None, Some(&advanced)] {
+            let cache = PassCache::new(binding(), key).unwrap();
+            let mut baseline = None;
+            for revision in [
+                501,
+                502,
+                1_u64 << 53,
+                (1_u64 << 53) + 1,
+                u64::MAX - 1,
+                u64::MAX,
+            ] {
+                let pass = cache
+                    .get_or_load(revision, now, |binding| {
+                        let reads: Vec<_> = members
+                            .iter()
+                            .map(|&(profile, row, head, present)| {
+                                weekly_read(profile, row, present.then_some(head))
+                            })
+                            .collect();
+                        let mut records = pass_records(revision);
+                        records.stage.pools.truncate(1);
+                        records.stage.pools[0].profiles.truncate(reads.len());
+                        records.weekly = Some(WeeklySnapshot::bind(binding, now, &reads)?);
+                        Ok(records)
+                    })
+                    .unwrap();
+                let plan = pass.plan(prior, now).unwrap();
+                assert_eq!(
+                    &plan.puts,
+                    baseline.get_or_insert_with(|| plan.puts.clone())
+                );
+                let plain = plan.transaction(None);
+                let (guards, _) = plain.split_once(r#"],"lease_guards":[],"#).unwrap();
+                assert_eq!(
+                    guards.matches(r#""expected":"#).count(),
+                    6 + 2 * members.len()
+                );
+                let mut expected = vec![
+                    guard(STAGE, RECEIPT_KEY, prior.map(|r| r.version)),
+                    guard(STAGE, key, Some(revision)),
+                ];
+                for r in &markers {
+                    expected.push(guard(&r.namespace, &r.key, Some(r.version)));
+                }
+                for &(_, row, head, present) in members {
+                    expected.push(guard(QUOTA, &row.key, Some(row.version)));
+                    expected.push(guard(QUOTA, &head.key, present.then_some(head.version)));
+                }
+                // Removing each exact guard once must leave only separators.
+                let mut rest = guards.to_owned();
+                for (target, exact) in &expected {
+                    assert_eq!(rest.matches(target).count(), 1);
+                    assert_eq!(rest.matches(exact).count(), 1);
+                    rest = rest.replacen(exact, "", 1);
+                }
+                assert_eq!(
+                    rest,
+                    format!(
+                        r#"{{"ack":"Flush","guards":[{}"#,
+                        ",".repeat(expected.len() - 1)
+                    )
+                );
+                let empty = r#""lease_guards":[]"#;
+                assert_eq!(plain.matches(empty).count(), 1);
+                for generation in [(1_u64 << 53) + 3, u64::MAX - 2] {
+                    let lease = LeaseGuard {
+                        namespace: STAGE.into(),
+                        resource: RECEIPT_KEY.into(),
+                        holder: "fixture-holder".into(),
+                        generation,
+                        token: "fixture".into(),
+                    };
+                    let array = format!(
+                        r#""lease_guards":[{{"namespace":"fixture-stage","resource":"stage/receipt","holder":"fixture-holder","generation":{generation},"token":"fixture"}}]"#
+                    );
+                    assert_eq!(
+                        plan.transaction(Some(&lease)),
+                        plain.replacen(empty, &array, 1)
+                    );
+                }
+            }
+        }
+    }
+}
