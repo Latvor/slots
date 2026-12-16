@@ -2971,3 +2971,119 @@ fn advance_confirmation_distinguishes_adjacent_versions_at_the_read_limit() {
         GrantError::CommitMismatch
     );
 }
+
+// Keep the ticket unplanned in both wire forms. Only the launch carries
+// the reservation when the second half of each comparison runs.
+fn unplanned_ticket_marker(m: &mut Model, omit: bool) {
+    let ticket = ticket_text(m);
+    let marker = r#""plan_reservation_id":null,"#;
+    assert!(ticket.contains(marker));
+    if omit {
+        let absent = ticket.replacen(marker, "", 1);
+        assert!(!absent.contains("plan_reservation_id"));
+        set(m, "ticket/7", &absent);
+    }
+}
+
+fn reserve_launch_only(m: &mut Model) {
+    let row = m.bus.get(SCHED, "launch/7").unwrap();
+    let text = String::from_utf8(row.value).unwrap();
+    assert!(!text.contains("plan_reservation_id"));
+    let planned = text.replacen('{', r#"{"plan_reservation_id":"plan-launch-only","#, 1);
+    set(m, "launch/7", &planned);
+}
+
+#[test]
+fn launch_plan_refuses_either_current_release_signal() {
+    let census = census_of(&[BUILD]);
+    for omit in [false, true] {
+        for (ticket, custody) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut m = released_model();
+            if !ticket {
+                m.tickets.get_mut(&BUILD).unwrap().release = None;
+                m.write_ticket(BUILD);
+            }
+            if !custody {
+                m.custody.get_mut(&BUILD).unwrap().releases.clear();
+                m.write_custody(BUILD);
+            }
+            unplanned_ticket_marker(&mut m, omit);
+            let plain = account_both(&m, &census);
+            match (ticket, custody) {
+                (true, true) => assert_eq!(
+                    plain.unwrap().accounting.job(BUILD).unwrap().phase,
+                    Phase::Released
+                ),
+                (true, false) => {
+                    assert_eq!(plain.unwrap_err(), GrantError::GhostRelease { job: BUILD })
+                }
+                (false, true) => {
+                    assert_eq!(plain.unwrap_err(), GrantError::SplitRelease { job: BUILD })
+                }
+                (false, false) => assert_eq!(
+                    plain.unwrap().accounting.job(BUILD).unwrap().phase,
+                    Phase::HandedOff
+                ),
+            }
+
+            reserve_launch_only(&mut m);
+            let planned = account_both(&m, &census);
+            if ticket || custody {
+                assert_eq!(
+                    planned.unwrap_err(),
+                    GrantError::PlannedRelease { job: BUILD },
+                    "omit={omit}, ticket={ticket}, custody={custody}"
+                );
+            } else {
+                let a = planned.unwrap().accounting;
+                check_invariants(&a);
+                let j = a.job(BUILD).unwrap();
+                assert_eq!(j.phase, Phase::HandedOff);
+                assert_eq!(j.charged, j.original);
+                assert_eq!(a.agents.free, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn launch_plan_distinguishes_prior_release_from_current_custody() {
+    let census = census_of(&[BUILD]);
+    for omit in [false, true] {
+        let mut m = released_model();
+        m.grant(BUILD, 2, 22);
+        unplanned_ticket_marker(&mut m, omit);
+        reserve_launch_only(&mut m);
+        let a = account_both(&m, &census).unwrap().accounting;
+        check_invariants(&a);
+        let j = a.job(BUILD).unwrap();
+        assert_eq!(j.generation, Some(2));
+        assert_eq!(j.handoff.as_ref().unwrap().generation, 1);
+        assert_eq!(j.releases, 1);
+        assert_eq!(j.phase, Phase::HandedOff);
+        assert!(j.release.is_none() && j.released.is_empty());
+        assert_eq!(j.charged, j.original);
+        assert_eq!((a.agents.occupied_agent_slots, a.agents.free), (1, 0));
+
+        // Move just the custody release to the current grant and fence.
+        let releases = &mut m.custody.get_mut(&BUILD).unwrap().releases;
+        let old = releases.remove(&1).unwrap();
+        releases.insert(2, (22, old.1, old.2));
+        m.write_custody(BUILD);
+        assert_eq!(
+            account_both(&m, &census).unwrap_err(),
+            GrantError::PlannedRelease { job: BUILD }
+        );
+
+        // A release before its own handoff is invalid history.
+        let c = m.custody.get_mut(&BUILD).unwrap();
+        c.releases.clear();
+        c.releases.insert(1, old);
+        c.handoff = (2, 22, 1_796_160_005);
+        m.write_custody(BUILD);
+        assert!(matches!(
+            account_both(&m, &census),
+            Err(GrantError::FenceMismatch { job: BUILD, .. })
+        ));
+    }
+}
