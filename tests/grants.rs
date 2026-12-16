@@ -2052,3 +2052,167 @@ fn max_jobs_counts_distinct_jobs_whatever_their_phase_or_occupancy() {
     rewrite_at_bound(&mut m, &census, &mixed, released);
     refused_past_bound(&mut m, &census, max + 1);
 }
+
+// ------------------------------------------------------------ terminal custody
+
+#[test]
+fn terminal_tickets_still_require_matching_custody() {
+    // Settlement may update the ticket alone or both ticket and launch.
+    // Keep a running peer so its valid census cannot mask bad terminal custody.
+    let census = census_of(&[SECOND]);
+    for state in TERMINAL {
+        for update_launch in [false, true] {
+            let mut m = released_model();
+            m.dispatch(SECOND, None, &build_uses());
+            m.grant(SECOND, 1, 12);
+            if update_launch {
+                m.settle(BUILD, state);
+            } else {
+                m.tickets.get_mut(&BUILD).unwrap().state = state;
+                m.write_ticket(BUILD);
+            }
+            let valid = account_both(&m, &census).unwrap();
+            assert_eq!(valid.accounting.job(BUILD).unwrap().phase, Phase::Settled);
+            assert_eq!(valid.accounting.job(SECOND).unwrap().phase, Phase::Plain);
+
+            // Change one ticket field at a time, leaving the custody row intact.
+            let ticket = m.tickets[&BUILD].clone();
+            let uses = &mut m.tickets.get_mut(&BUILD).unwrap().uses;
+            uses.iter_mut().find(|(name, _)| *name == "cpu").unwrap().1 += 1.0;
+            m.write_ticket(BUILD);
+            assert_eq!(
+                account_both(&m, &census).unwrap_err(),
+                GrantError::OriginalChanged { job: BUILD },
+                "{state}, update_launch={update_launch}"
+            );
+
+            m.tickets.insert(BUILD, ticket);
+            m.tickets.get_mut(&BUILD).unwrap().opt = Some(AGENT_B);
+            m.write_ticket(BUILD);
+            assert_eq!(
+                account_both(&m, &census).unwrap_err(),
+                GrantError::RequesterMismatch { job: BUILD },
+                "{state}, update_launch={update_launch}"
+            );
+        }
+    }
+}
+
+/// Settlement leaves the retained custody row beside its terminal ticket, and
+/// both accounting entry points still check the pair. A custody release filed
+/// with another share refuses with `ShareMismatch`, and custody whose ticket
+/// was not read refuses with `GhostCustody`, in every terminal state, whether
+/// settlement rewrote only the ticket or both ticket and launch, with no
+/// running demand or beside a running peer whose census is valid.
+#[test]
+fn terminal_custody_refuses_another_released_share_or_an_unread_ticket() {
+    let filed = format!(r#""released":{{"agent":{U}}}"#);
+    let other = format!(r#""released":{{"agent":{U},"cpu":{U}}}"#);
+    for peer in [false, true] {
+        let census = if peer {
+            census_of(&[SECOND])
+        } else {
+            census_of(&[])
+        };
+        for state in TERMINAL {
+            for update_launch in [false, true] {
+                let case = format!("{state}, update_launch={update_launch}, peer={peer}");
+                let settled = || {
+                    let mut m = released_model();
+                    if peer {
+                        m.dispatch(SECOND, None, &build_uses());
+                        m.grant(SECOND, 1, 12);
+                    }
+                    if update_launch {
+                        m.settle(BUILD, state);
+                    } else {
+                        m.tickets.get_mut(&BUILD).unwrap().state = state;
+                        m.write_ticket(BUILD);
+                    }
+                    m
+                };
+
+                let m = settled();
+                let valid = account_both(&m, &census).unwrap();
+                let a = &valid.accounting;
+                check_invariants(a);
+                let job = a.job(BUILD).unwrap();
+                assert_eq!(job.phase, Phase::Settled, "{case}");
+                assert_eq!(job.releases, 1, "{case}");
+                let custody = m.bus.get(SCHED, "task-grant/7").unwrap();
+                assert_eq!(job.versions.custody, Some(custody.version), "{case}");
+                assert_eq!(
+                    a.job(SECOND).map(|j| j.phase),
+                    peer.then_some(Phase::Plain),
+                    "{case}"
+                );
+                assert_eq!(a.agents.occupied_agent_slots, u64::from(peer), "{case}");
+
+                // The custody release names a share other than the custody row's.
+                let mut m = settled();
+                let text = custody_text(&m);
+                let misfiled = text.replace(&filed, &other);
+                assert_ne!(misfiled, text);
+                set(&mut m, "task-grant/7", &misfiled);
+                assert_eq!(
+                    account_both(&m, &census).unwrap_err(),
+                    GrantError::ShareMismatch { job: BUILD },
+                    "{case}"
+                );
+
+                // Custody remains while its terminal ticket was not read.
+                let mut m = settled();
+                m.bus.kv.remove(&(SCHED.into(), "ticket/7".into()));
+                assert_eq!(
+                    account_both(&m, &census).unwrap_err(),
+                    GrantError::GhostCustody { job: BUILD },
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn retained_settled_custody_version_fences_receipt_publication() {
+    let mut m = Model::new(1);
+    settled_job(&mut m, BUILD);
+    let census = census_of(&[]);
+    let key = format!("task-grant/{BUILD}");
+    let before = account_both(&m, &census).unwrap();
+    let job = before.accounting.job(BUILD).unwrap();
+    assert_eq!(job.phase, Phase::Settled);
+    assert!(job.charged.is_empty());
+    let old = m.bus.get(SCHED, &key).unwrap();
+    assert_eq!(job.versions.custody, Some(old.version));
+    let stale = plan(&binding(), &before, None).unwrap();
+    assert!(stale.guards.contains(&Guard {
+        namespace: SCHED.into(),
+        key: key.clone(),
+        expected: Expected::Version(old.version),
+    }));
+
+    // Only the version of the retained custody row changes.
+    m.write_custody(BUILD);
+    let new = m.bus.get(SCHED, &key).unwrap();
+    assert_eq!(new.value, old.value);
+    assert!(new.version > old.version);
+    let seq = m.bus.seq;
+    assert_eq!(
+        m.bus.commit(&stale.guards, &stale.puts),
+        Err("guard conflict")
+    );
+    assert_eq!(m.bus.seq, seq);
+    assert!(m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).is_none());
+
+    let after = account_both(&m, &census).unwrap();
+    let mut expected = job.clone();
+    expected.versions.custody = Some(new.version);
+    assert_eq!(after.accounting.job(BUILD), Some(&expected));
+    assert_ne!(before.accounting.digest(), after.accounting.digest());
+    assert!(changes(Some(&before.accounting), &after.accounting).is_empty());
+    let (transition, receipt) = m.publish(AT);
+    assert_eq!(transition, GrantTransition::Initial);
+    assert_eq!(receipt.accounting, after.accounting);
+    assert_eq!(m.bus.seq, seq + 1);
+}
