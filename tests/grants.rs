@@ -2216,3 +2216,185 @@ fn retained_settled_custody_version_fences_receipt_publication() {
     assert_eq!(receipt.accounting, after.accounting);
     assert_eq!(m.bus.seq, seq + 1);
 }
+
+// ------------------------------------------------------ acquisition membership
+//
+// These controls describe the current read-sequence guarantee. A successful
+// commit alone does not establish that all current jobs were accounted.
+
+/// Pass time of the receipt left resident for an `Advance` publication.
+const RESIDENT_AT: f64 = AT - 10.0;
+
+/// Job 7 granted on two agent slots. With `advance`, a receipt published while
+/// job 7 was still waiting stays resident, so every later plan replaces it at
+/// its version; otherwise every later plan creates the first receipt.
+fn membership_fixture(advance: bool) -> Model {
+    let mut m = Model::new(2);
+    m.dispatch(BUILD, Some(AGENT_A), &build_uses());
+    if advance {
+        assert_eq!(m.publish(RESIDENT_AT).0, GrantTransition::Initial);
+    }
+    m.grant(BUILD, 1, 11);
+    m
+}
+
+/// Plans a snapshot against the model's resident receipt. `Initial` guards the
+/// receipt key as absent and `Advance` guards the resident version; every
+/// other guard comes from the acquisition alone.
+fn membership_plan(m: &Model, snap: &GrantSnapshot, advance: bool) -> GrantPlan {
+    let prior = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY);
+    assert_eq!(prior.is_some(), advance, "resident only when advancing");
+    let p = plan(&binding(), snap, prior.as_ref()).unwrap();
+    let (transition, expected) = match &prior {
+        None => (GrantTransition::Initial, Expected::Absent),
+        Some(r) => (
+            GrantTransition::Advance {
+                from: RESIDENT_AT,
+                version: r.version,
+            },
+            Expected::Version(r.version),
+        ),
+    };
+    assert_eq!(p.transition, transition);
+    assert_eq!(
+        p.guards[0],
+        Guard {
+            namespace: RECEIPTS.into(),
+            key: GRANTS_RECEIPT_KEY.into(),
+            expected,
+        }
+    );
+    p
+}
+
+/// The plan commits at the next version and its readback confirms.
+fn confirm_membership_plan(m: &mut Model, p: &GrantPlan) {
+    let seq = m.bus.seq;
+    let versions = m.bus.commit(&p.guards, &p.puts).unwrap();
+    assert_eq!(versions, vec![seq + 1]);
+    let row = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    assert_eq!(confirm(p, &versions, &[row]).unwrap(), p.receipt);
+}
+
+/// The plan conflicts, writes nothing and leaves any resident receipt as it was.
+fn conflict_membership_plan(m: &mut Model, p: &GrantPlan) {
+    let seq = m.bus.seq;
+    let resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY);
+    assert_eq!(m.bus.commit(&p.guards, &p.puts), Err("guard conflict"));
+    assert_eq!(m.bus.seq, seq);
+    assert_eq!(m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY), resident);
+}
+
+/// Two hosts read identical scheduler rows at one read sequence, and both
+/// selections pass the same running census because job 8 is still waiting.
+/// Only the full selection guards job 8's ticket and launch. Unchanged, both
+/// plans publish. Once job 8 starts, the full plan conflicts while the reduced
+/// plan still publishes its earlier snapshot: it reports one occupied agent
+/// slot where fresh accounting finds two. Both hold whether the plan creates
+/// the first receipt or advances a resident one.
+#[test]
+fn waiting_job_membership_changes_which_grants_conflict() {
+    for advance in [false, true] {
+        for grant_after_read in [false, true] {
+            let case = format!("advance={advance}, grant_after_read={grant_after_read}");
+            let mut m = membership_fixture(advance);
+            m.dispatch(SECOND, Some(AGENT_B), &build_uses());
+            let mut other = membership_fixture(advance);
+            other.dispatch(SECOND, Some(AGENT_B), &build_uses());
+            assert_eq!(m.bus.kv, other.bus.kv);
+            let full = m.acquire(AT);
+            let mut reduced = other.acquire(AT);
+            assert_eq!(full.read_seq, reduced.read_seq);
+            let ticket = format!("ticket/{SECOND}");
+            let launch = format!("launch/{SECOND}");
+            reduced.rows.retain(|r| r.key != ticket && r.key != launch);
+            assert_eq!(full.rows.len(), reduced.rows.len() + 2);
+            let census = census_of(&[BUILD]);
+            let read = |a| account_with_running_census(&binding(), a, &census).unwrap();
+            let all = read(&full);
+            let subset = read(&reduced);
+            assert_eq!(all.accounting.agents, subset.accounting.agents);
+            assert_eq!(all.accounting.job(SECOND).unwrap().phase, Phase::Waiting);
+            assert!(subset.accounting.job(SECOND).is_none());
+            let guarded = membership_plan(&m, &all, advance);
+            let partial = membership_plan(&other, &subset, advance);
+            for key in [ticket, launch] {
+                let g = Guard {
+                    namespace: SCHED.into(),
+                    expected: Expected::Version(m.bus.get(SCHED, &key).unwrap().version),
+                    key,
+                };
+                assert!(guarded.guards.contains(&g), "{case}");
+                assert!(!partial.guards.contains(&g), "{case}");
+            }
+            if grant_after_read {
+                m.grant(SECOND, 1, 22);
+                other.grant(SECOND, 1, 22);
+                assert_eq!(m.bus.kv, other.bus.kv);
+                conflict_membership_plan(&mut m, &guarded);
+            } else {
+                confirm_membership_plan(&mut m, &guarded);
+            }
+            confirm_membership_plan(&mut other, &partial);
+            if grant_after_read {
+                let now = account_both(&other, &census_of(&[BUILD, SECOND])).unwrap();
+                assert_eq!(now.accounting.agents.occupied_agent_slots, 2, "{case}");
+                assert_eq!(
+                    partial.receipt.accounting.agents.occupied_agent_slots, 1,
+                    "{case}"
+                );
+                assert!(partial.receipt.accounting.job(SECOND).is_none(), "{case}");
+            }
+        }
+    }
+}
+
+/// A plan guards capacity and the rows its acquisition read, never a key it
+/// did not see. A new running job, a first custody row for a represented job
+/// and a first launch row for a waiting job each change fresh accounting, yet
+/// the earlier plan still publishes its snapshot; a capacity change conflicts
+/// and writes nothing. Both hold whether the plan creates the first receipt or
+/// advances a resident one. This pins the current guarantee only: it does not
+/// decide whether publication must establish commit-time membership.
+#[test]
+fn newly_created_rows_are_outside_the_original_grant_guards() {
+    for advance in [false, true] {
+        for case in ["new job", "first custody", "first launch", "capacity"] {
+            let mut m = membership_fixture(advance);
+            let launch = (SCHED.to_string(), format!("launch/{SECOND}"));
+            if case == "first launch" {
+                m.dispatch(SECOND, None, &build_uses());
+                assert!(m.bus.kv.remove(&launch).is_some());
+            }
+            let census = census_of(&[BUILD]);
+            let before = account_both(&m, &census).unwrap();
+            let p = membership_plan(&m, &before, advance);
+            match case {
+                "new job" => {
+                    m.dispatch(SECOND, None, &build_uses());
+                    m.grant(SECOND, 1, 22);
+                }
+                "first custody" => assert!(m.hand_off(BUILD, 1_796_160_005)),
+                "first launch" => m.write_launch(SECOND),
+                "capacity" => {
+                    m.set_capacity(2, 3);
+                    conflict_membership_plan(&mut m, &p);
+                    continue;
+                }
+                _ => unreachable!(),
+            }
+            let current = if case == "new job" {
+                census_of(&[BUILD, SECOND])
+            } else {
+                census
+            };
+            let after = account_both(&m, &current).unwrap();
+            assert_ne!(
+                before.accounting.rows_digest, after.accounting.rows_digest,
+                "{case}, advance={advance}"
+            );
+            confirm_membership_plan(&mut m, &p);
+            assert_eq!(p.receipt.accounting, before.accounting);
+        }
+    }
+}
