@@ -3644,3 +3644,176 @@ fn armed_override_retry_distinguishes_equal_and_successor_observations() {
         );
     }
 }
+
+// An armed override must end strictly after set_at and no later than its own
+// bound reset, whatever a newer observation reports. From an absent or armed
+// previous head, an invalid refresh retires the cached pass during and after
+// the load, and older reloads stay refused. A corrected retry at the same
+// revision binds each valid deadline with exact guards, is reused until its
+// deadline and expires at exact and straddling clocks. At reset equality no
+// timestamp moves; the active flag and head version distinguish the retry.
+#[test]
+fn armed_deadline_ordering_retires_invalid_refreshes_until_a_corrected_retry() {
+    let b = binding();
+    let now = clock(AT_US);
+    let reset = AT_US + 120;
+    let (obs, original) = weekly_rows("p1", AT_US, reset, reset - 1);
+    let load = |revision, head: Option<&Record>| {
+        let mut r = pass_records(revision);
+        r.stage.pools.truncate(1);
+        r.stage.pools[0].profiles.truncate(1);
+        r.weekly = Some(WeeklySnapshot::bind(
+            &b,
+            now,
+            &[weekly_read("p1", &obs, head)],
+        )?);
+        Ok(r)
+    };
+    for (previous, previous_deadline) in [(None, reset), (Some(&original), reset - 1)] {
+        for (bound, end) in [
+            (reset, AT_US - 1),
+            (reset, AT_US),
+            (reset, reset + 1),
+            // The newer observation's reset cannot extend the head's own bound.
+            (reset - 2, reset - 1),
+        ] {
+            let (_, mut invalid) = weekly_rows("p1", AT_US, bound, end);
+            invalid.version = 401;
+            for deadline in [AT_US + 1, reset - 1, reset] {
+                let cache = PassCache::new(b.clone(), "inputs").unwrap();
+                let old = cache
+                    .get_or_load(501, now, |_| load(501, previous))
+                    .unwrap();
+                let before = old.plan(None, now).unwrap();
+                let h = &old.weekly.as_ref().unwrap().windows()["p1"];
+                assert_eq!(
+                    (h.override_active, h.effective_deadline_us),
+                    (previous.is_some(), previous_deadline)
+                );
+                assert!(before.guards.contains(&Guard {
+                    namespace: QUOTA.into(),
+                    key: original.key.clone(),
+                    expected: previous.map_or(Expected::Absent, |r| Expected::Version(r.version)),
+                }));
+
+                let failed = cache.get_or_load(502, now, |_| {
+                    assert_eq!(old.plan(None, now).unwrap_err(), PublishError::PassReplaced);
+                    load(502, Some(&invalid))
+                });
+                assert_eq!(
+                    failed.unwrap_err(),
+                    BindError::Malformed {
+                        key: invalid.key.clone(),
+                        reason: "inconsistent override evidence"
+                    },
+                    "bound={bound}, end={end}"
+                );
+                let retired = || {
+                    assert_eq!(old.plan(None, now).unwrap_err(), PublishError::PassReplaced);
+                    assert_eq!(
+                        cache.get_or_load(501, now, |_| unreachable!()).unwrap_err(),
+                        BindError::CallerMoved
+                    );
+                };
+                retired();
+
+                let (_, mut corrected) = weekly_rows("p1", AT_US, reset, deadline);
+                corrected.version = 402;
+                let retry = cache
+                    .get_or_load(502, now, |_| load(502, Some(&corrected)))
+                    .unwrap();
+                retired();
+                let h = &retry.weekly.as_ref().unwrap().windows()["p1"];
+                assert!(h.override_active);
+                assert_eq!(h.head_version, Some(corrected.version));
+                assert_eq!(
+                    (h.effective_deadline_us, h.raw_reset_us, h.valid_until_us),
+                    (deadline, reset, deadline)
+                );
+                let last = clock(deadline - 1);
+                let hit = cache.get_or_load(502, last, |_| unreachable!()).unwrap();
+                assert!(std::sync::Arc::ptr_eq(&retry, &hit));
+                let plan = hit.plan(None, last).unwrap();
+                assert!(plan.receipt.stage.contains(r#""override_active":true"#));
+                assert_ne!(plan.receipt.digest, before.receipt.digest);
+                for (ns, key, version) in [
+                    (QUOTA, obs.key.as_str(), obs.version),
+                    (QUOTA, corrected.key.as_str(), corrected.version),
+                    (STAGE, "inputs", 502),
+                ] {
+                    assert!(plan.guards.contains(&Guard {
+                        namespace: ns.into(),
+                        key: key.into(),
+                        expected: Expected::Version(version)
+                    }));
+                }
+                for edge in [Clock::new(deadline - 1, deadline).unwrap(), clock(deadline)] {
+                    assert_eq!(hit.plan(None, edge).unwrap_err(), PublishError::CallerClock);
+                    assert_eq!(
+                        cache
+                            .get_or_load(502, edge, |_| unreachable!())
+                            .unwrap_err(),
+                        BindError::InvalidClock
+                    );
+                }
+            }
+        }
+    }
+}
+
+// At reset equality the deadline cannot distinguish a proven activation from
+// one whose set time falls inside the clock's uncertainty interval. Both bind
+// identical timestamps under a head version beyond binary64 precision; only
+// the active flag, and so the digest, of the parsed receipts differs.
+#[test]
+fn reset_equality_receipt_distinguishes_activation_at_the_lower_clock_bound() {
+    let lo = AT_US - 2;
+    let now = Clock::new(lo, AT_US).unwrap();
+    let reset = AT_US + 120;
+    let obs = weekly_rows("p1", lo - 1, reset, reset).0;
+    let bind = |set: u64, active: bool| {
+        let mut head = weekly_rows("p1", set, reset, reset).1;
+        head.version = (1_u64 << 53) + 1;
+        let cache = PassCache::new(binding(), "inputs").unwrap();
+        let pass = cache
+            .get_or_load(501, now, |b| {
+                let mut r = pass_records(501);
+                r.clock = now;
+                r.stage.pools.truncate(1);
+                r.stage.pools[0].profiles.truncate(1);
+                r.weekly = Some(WeeklySnapshot::bind(
+                    b,
+                    now,
+                    &[weekly_read("p1", &obs, Some(&head))],
+                )?);
+                Ok(r)
+            })
+            .unwrap();
+        let h = &pass.weekly.as_ref().unwrap().windows()["p1"];
+        assert_eq!(h.override_active, active);
+        assert_eq!(
+            (h.raw_reset_us, h.effective_deadline_us, h.valid_until_us),
+            (reset, reset, reset)
+        );
+        let plan = pass.plan(None, now).unwrap();
+        assert!(plan.guards.contains(&Guard {
+            namespace: QUOTA.into(),
+            key: head.key.clone(),
+            expected: Expected::Version(head.version),
+        }));
+        let version = format!(r#""head_version":{},"#, head.version);
+        assert!(plan.receipt.stage.contains(&version));
+        assert_eq!(Receipt::parse(&plan.puts[0].value).unwrap(), plan.receipt);
+        plan.receipt
+    };
+    let certain = bind(lo, true);
+    let uncertain = bind(lo + 1, false);
+    assert!(certain.stage.contains(r#""override_active":true"#));
+    assert_eq!(
+        certain
+            .stage
+            .replace(r#""override_active":true"#, r#""override_active":false"#),
+        uncertain.stage
+    );
+    assert_ne!(certain.digest, uncertain.digest);
+}
