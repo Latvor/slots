@@ -1887,3 +1887,160 @@ fn native_receipt_predecessor_must_be_exactly_readable_before_advance() {
         );
     }
 }
+
+fn native_demand_fields(
+    phase: Option<&str>,
+    wake: Option<&str>,
+    running: Option<&str>,
+    available: Option<&str>,
+) -> Acquisition {
+    let mut acq = acquisition();
+    let row = acq
+        .rows
+        .iter_mut()
+        .find(|r| r.key == demand_key("d:/work/alpha"))
+        .unwrap();
+    let mut json = format!(r#"{{"at":{},"instance":"d:/work/alpha""#, AT - 10.0);
+    for (field, value) in [
+        ("phase_waiting", phase),
+        ("wake_pending", wake),
+        ("running", running),
+        ("could_use", available),
+    ] {
+        if let Some(raw) = value {
+            json.push_str(&format!(r#","{field}":{raw}"#));
+        }
+    }
+    json.push('}');
+    row.value = json.into_bytes();
+    acq
+}
+
+#[test]
+fn native_demand_selects_could_use_when_either_flag_is_true() {
+    let flags = [None, Some("null"), Some("false"), Some("true")];
+    for phase in flags {
+        for wake in flags {
+            let acq = native_demand_fields(phase, wake, Some("2"), Some("5"));
+            let input = bind(&binding(), &acq).unwrap();
+            let row = input
+                .demand
+                .iter()
+                .find(|r| r.instance == "d:/work/alpha")
+                .unwrap();
+            let waiting = [phase, wake].contains(&Some("true"));
+            assert_eq!(
+                (row.waiting, row.wanted()),
+                (waiting, if waiting { 5 } else { 2 }),
+                "phase={phase:?} wake={wake:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_demand_checks_both_flags_even_with_a_true_peer() {
+    for bad in ["0", r#""true""#, "[]", "{}"] {
+        for peer in [None, Some("null"), Some("false"), Some("true")] {
+            for (phase, wake) in [(Some(bad), peer), (peer, Some(bad))] {
+                let acq = native_demand_fields(phase, wake, Some("2"), Some("5"));
+                assert_eq!(
+                    bind_err(&acq),
+                    BindError::Malformed {
+                        key: demand_key("d:/work/alpha"),
+                        reason: "demand flag is not boolean"
+                    },
+                    "phase={phase:?} wake={wake:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn native_demand_requires_both_counts_and_preserves_zero() {
+    for phase in [Some("false"), Some("true")] {
+        for bad in [
+            None,
+            Some("null"),
+            Some("-1"),
+            Some("1.5"),
+            Some(r#""0""#),
+            Some("false"),
+        ] {
+            for (running, available) in [(bad, Some("5")), (Some("2"), bad)] {
+                let acq = native_demand_fields(phase, None, running, available);
+                assert_eq!(
+                    bind_err(&acq),
+                    BindError::Malformed {
+                        key: demand_key("d:/work/alpha"),
+                        reason: "demand quantity is not a count"
+                    },
+                    "phase={phase:?} running={running:?} could_use={available:?}"
+                );
+            }
+        }
+        for (running, available) in [(0, 5), (2, 0)] {
+            let acq = native_demand_fields(
+                phase,
+                None,
+                Some(&running.to_string()),
+                Some(&available.to_string()),
+            );
+            let input = bind(&binding(), &acq).unwrap();
+            let row = input
+                .demand
+                .iter()
+                .find(|r| r.instance == "d:/work/alpha")
+                .unwrap();
+            assert_eq!((row.running, row.could_use), (running, available));
+            assert_eq!(row.wanted(), if row.waiting { available } else { running });
+        }
+    }
+}
+
+// Every variant wants two slots. The receipt keeps both quantities and
+// the combined waiting bit, but cannot identify which flag caused the wait.
+#[test]
+fn demand_receipt_preserves_unselected_counts_and_merges_waiting_flags() {
+    let b = binding();
+    let c = caller_snapshot(&b, &caller()).unwrap();
+    let publish = |running: u64, could_use: u64, flags: &str| {
+        let mut a = acquisition();
+        let row = a.rows.iter_mut().find(|r| r.namespace == DEMAND).unwrap();
+        let value = format!(
+            r#"{{"at":{},"instance":"alpha","running":{running},"could_use":{could_use}{flags}}}"#,
+            AT - 10.0
+        );
+        *row = Record::new(DEMAND, &demand_key("alpha"), value, row.version);
+        let stage = produce(&b, &a).unwrap();
+        assert_eq!(stage.demand["alpha"].wanted(), 2);
+        let p = plan(&b, &stage, &c, None).unwrap();
+        let readback = committed(&p, 500);
+        let parsed = Receipt::parse(&readback.value).unwrap();
+        assert_eq!(parsed, confirm(&p, &[500], &[readback]).unwrap());
+        assert_eq!(parsed.stage, stage.canonical());
+        p
+    };
+
+    let phase = r#","phase_waiting":true"#;
+    let waiting = publish(2, 2, phase);
+    let not_waiting = publish(2, 2, "");
+    assert_eq!(waiting.puts, publish(2, 2, r#","wake_pending":true"#).puts);
+    assert_eq!(
+        not_waiting.puts,
+        publish(2, 2, r#","phase_waiting":false,"wake_pending":null"#).puts
+    );
+
+    for (left, right) in [
+        (&not_waiting, &waiting),
+        (&not_waiting, &publish(2, 5, "")),
+        (&waiting, &publish(5, 2, phase)),
+    ] {
+        assert_ne!(left.receipt.digest, right.receipt.digest);
+        assert_eq!(
+            confirm(left, &[500], &[committed(right, 500)]).unwrap_err(),
+            PublishError::ReadbackMismatch(RECEIPT_KEY.into())
+        );
+    }
+}
