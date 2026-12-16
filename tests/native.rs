@@ -2156,3 +2156,166 @@ fn native_demand_binds_integer_spellings_like_integer_tokens() {
     *row = change(row, &at, &format!("{at}.00000000000000001"));
     assert_eq!(publish(&rounded_time).puts, publish(&acq).puts);
 }
+
+// Coverage rows bind as integers in 0..=2^53 in any exact spelling. Tokens that
+// binary64 rounds onto a count refuse: a fraction, underflow of either sign and
+// a decimal above 2^53.
+#[test]
+fn coverage_rows_require_exact_integers_before_rounding() {
+    let record = coverage(Source::Demand, AT, 2, 103);
+    let decode = |raw: &str| {
+        let r = change(&record, r#""rows":2"#, &format!(r#""rows":{raw}"#));
+        decode_source_window(&r, Source::Demand.name())
+    };
+    for raw in ["0", "2.0", "20e-1", "9007199254740992.0"] {
+        assert_eq!(decode(raw).unwrap().version, 103);
+    }
+    for raw in [
+        "2.0000000000000001",
+        "1e-400",
+        "-1e-400",
+        "9007199254740993.0",
+    ] {
+        assert_eq!(
+            decode(raw).unwrap_err(),
+            BindError::Malformed {
+                key: record.key.clone(),
+                reason: "coverage rows is not a count"
+            },
+            "{raw}"
+        );
+    }
+}
+
+// A fraction that rounds onto the resident count refuses before the rows are
+// counted, for quota, rotation, demand and quota-state coverage.
+#[test]
+fn coverage_rows_cannot_round_to_the_resident_count() {
+    let rounded = |r: &Record, n: u64| {
+        change(
+            r,
+            &format!(r#""rows":{n}"#),
+            &format!(r#""rows":{n}.0000000000000001"#),
+        )
+    };
+    let error = |r: &Record| BindError::Malformed {
+        key: r.key.clone(),
+        reason: "coverage rows is not a count",
+    };
+    for (source, n) in [
+        (Source::Quota, 4),
+        (Source::Rotation, 3),
+        (Source::Demand, 2),
+    ] {
+        let mut a = acquisition();
+        let row = a
+            .before
+            .iter_mut()
+            .find(|r| r.key == Binding::coverage_key(source))
+            .unwrap();
+        *row = rounded(row, n);
+        let expected = error(row);
+        a.after = a.before.clone();
+        assert_eq!(bind_err(&a), expected);
+    }
+    let mut c = caller();
+    let r = rounded(c.before.as_ref().unwrap(), 3);
+    c.before = Some(r.clone());
+    c.after = Some(r.clone());
+    assert_eq!(caller_snapshot(&binding(), &c).unwrap_err(), error(&r));
+}
+
+// With no resident demand rows, only an exact zero can attest the empty
+// prefix. A small nonzero token may round to zero in floating point.
+#[test]
+fn empty_demand_publication_requires_an_exact_zero_row_count() {
+    let b = binding();
+    let c = caller_snapshot(&b, &caller()).unwrap();
+    let empty = |raw: &str| {
+        let mut a = acquisition();
+        a.rows.retain(|r| r.namespace != DEMAND);
+        let marker = a.before.iter_mut().find(|r| r.namespace == DEMAND).unwrap();
+        *marker = change(marker, r#""rows":2"#, &format!(r#""rows":{raw}"#));
+        a.after = a.before.clone();
+        a
+    };
+    let publish = |raw: &str| {
+        let stage = produce(&b, &empty(raw)).unwrap();
+        assert_eq!(stage.coverage[&Source::Demand], Coverage::Covered);
+        assert!(stage.demand.is_empty());
+        let p = plan(&b, &stage, &c, None).unwrap();
+        let row = committed(&p, 500);
+        assert_eq!(confirm(&p, &[500], &[row]).unwrap(), p.receipt);
+        p.puts
+    };
+    let zero = publish("0");
+    assert_eq!(publish("0e-400"), zero);
+    assert_eq!(publish("-0.0"), zero);
+    assert_eq!(
+        bind_err(&empty("10e-1")),
+        BindError::RowCount {
+            source: "demand".into(),
+            attested: 1,
+            found: 0
+        }
+    );
+    for raw in ["1e-400", "-1e-400"] {
+        assert_eq!(
+            produce(&b, &empty(raw)).unwrap_err(),
+            BindError::Malformed {
+                key: Binding::coverage_key(Source::Demand),
+                reason: "coverage rows is not a count",
+            },
+            "{raw}"
+        );
+    }
+}
+
+// Every coverage source binds decimal and exponent spellings of its count and
+// refuses fractions, whether or not binary64 rounds them onto the count.
+#[test]
+fn coverage_rows_require_exact_counts() {
+    let mut accepted = Vec::new();
+    for (i, n) in [4, 3, 2, 3].into_iter().enumerate() {
+        for (raw, valid) in [
+            (format!("{n}.0"), true),
+            (format!("{n}0e-1"), true),
+            (format!("{n}.0000000000000001"), false),
+            (format!("{n}.5"), false),
+        ] {
+            let mut a = acquisition();
+            let mut c = caller();
+            let record = if i == 3 {
+                c.before.as_mut().unwrap()
+            } else {
+                &mut a.before[i]
+            };
+            let key = record.key.clone();
+            record.value = String::from_utf8(record.value.clone())
+                .unwrap()
+                .replace(&format!("\"rows\":{n}"), &format!("\"rows\":{raw}"))
+                .into_bytes();
+            a.after = a.before.clone();
+            c.after = c.before.clone();
+            let result = if i == 3 {
+                caller_snapshot(&binding(), &c).map(|_| ())
+            } else {
+                bind(&binding(), &a).map(|_| ())
+            };
+            if valid {
+                result.unwrap()
+            } else if result.is_ok() {
+                accepted.push((i, raw))
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    BindError::Malformed {
+                        key,
+                        reason: "coverage rows is not a count"
+                    }
+                );
+            }
+        }
+    }
+    assert!(accepted.is_empty(), "observed accepted {accepted:?}");
+}

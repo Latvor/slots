@@ -121,9 +121,11 @@ fn window(record: &Record, source: &str) -> Result<Window, BindError> {
     if since > until {
         return Err(malformed(record, "coverage window is inverted"));
     }
+    // Attested rows are compared with the rows read, so they are the integer
+    // their token spells, never a rounding.
     let rows = value
         .get("rows")
-        .count()
+        .exact_count()
         .ok_or_else(|| malformed(record, "coverage rows is not a count"))?;
     Ok(Window {
         attestation: Attestation {
