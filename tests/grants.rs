@@ -1661,3 +1661,221 @@ fn grants_plan_fences_capacity_and_row_versions_against_concurrent_advance() {
     m.set_capacity(2, 4);
     assert_eq!(m.bus.commit(&p.guards, &p.puts), Err("guard conflict"));
 }
+
+#[test]
+fn disappearance_replays_at_one_version_until_accounting_changes() {
+    let mut m = released_model();
+    m.publish(AT);
+    let prior = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    // Model a terminal group leaving the acquisition before the next publication.
+    // The receipt witnesses disappearance, not the scheduler's terminal state.
+    m.settle(BUILD, "done");
+    for prefix in ["ticket", "launch", "task-grant"] {
+        let key = (SCHED.into(), format!("{prefix}/{BUILD}"));
+        assert!(m.bus.kv.remove(&key).is_some());
+    }
+    let before = m.bus.seq;
+    let (transition, lost) = m.publish(AT + 10.0);
+    assert_eq!(
+        transition,
+        GrantTransition::Advance {
+            from: AT,
+            version: prior.version,
+        }
+    );
+    assert_eq!(m.bus.seq, before + 1);
+    assert_eq!(
+        lost.changes,
+        vec![Change {
+            job: BUILD,
+            from: Some((Phase::Released, Some(1))),
+            to: None,
+        }]
+    );
+    let resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    let version = resident.version;
+    let published = m.bus.seq;
+    for at in [AT + 10.0, AT + 20.0] {
+        let (transition, replay) = m.publish(at);
+        assert_eq!(transition, GrantTransition::Current { version });
+        assert_eq!(replay, lost);
+        assert_eq!(m.bus.seq, published);
+        assert_eq!(m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap(), resident);
+    }
+    // A capacity-only advance does not report the same disappearance again.
+    m.set_capacity(2, 2);
+    let (next, receipt) = m.publish(AT + 30.0);
+    assert_eq!(
+        next,
+        GrantTransition::Advance {
+            from: AT + 10.0,
+            version
+        }
+    );
+    assert!(receipt.changes.is_empty());
+}
+
+/// Drop a job's scheduler rows, as a scheduler retiring a terminal group from
+/// the acquisition does.
+fn retire(m: &mut Model, id: u64) {
+    for prefix in ["ticket", "launch", "task-grant"] {
+        let key = (SCHED.into(), format!("{prefix}/{id}"));
+        assert!(m.bus.kv.remove(&key).is_some());
+    }
+}
+
+/// A published `Released` job settles and is retired, and the next pass
+/// publishes its disappearance. With `observed` a pass publishes the
+/// settlement first; without it this is the direct omission above.
+fn omission(observed: bool) -> (Model, GrantReceipt) {
+    let mut m = released_model();
+    m.publish(AT);
+    m.settle(BUILD, "done");
+    if observed {
+        m.publish(AT + 5.0);
+    }
+    retire(&mut m, BUILD);
+    let (_, lost) = m.publish(AT + 10.0);
+    (m, lost)
+}
+
+/// A settlement published before the omission is the phase the disappearance
+/// records. That receipt is written once, replays at one version without
+/// writes and is not repeated by a capacity advance. Its accounting and digest
+/// equal the direct omission's while its changes differ: the digest does not
+/// establish which history led to it.
+#[test]
+fn observed_settlement_disappears_once_with_the_direct_omission_digest() {
+    let mut m = released_model();
+    m.publish(AT);
+    m.settle(BUILD, "done");
+    let (_, settled) = m.publish(AT + 5.0);
+    assert_eq!(
+        settled.changes,
+        vec![Change {
+            job: BUILD,
+            from: Some((Phase::Released, Some(1))),
+            to: Some((Phase::Settled, Some(1))),
+        }]
+    );
+    let prior = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    retire(&mut m, BUILD);
+    let before = m.bus.seq;
+    let (transition, lost) = m.publish(AT + 10.0);
+    assert_eq!(
+        transition,
+        GrantTransition::Advance {
+            from: AT + 5.0,
+            version: prior.version,
+        }
+    );
+    assert_eq!(m.bus.seq, before + 1, "one receipt write");
+    assert_eq!(
+        lost.changes,
+        vec![Change {
+            job: BUILD,
+            from: Some((Phase::Settled, Some(1))),
+            to: None,
+        }]
+    );
+    let resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    let version = resident.version;
+    let published = m.bus.seq;
+    for at in [AT + 10.0, AT + 20.0, AT + 30.0] {
+        let (transition, replay) = m.publish(at);
+        assert_eq!(transition, GrantTransition::Current { version });
+        assert_eq!(replay, lost);
+        assert_eq!(m.bus.seq, published, "a current replay writes nothing");
+        assert_eq!(m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap(), resident);
+    }
+    m.set_capacity(2, 2);
+    let before = m.bus.seq;
+    let (next, receipt) = m.publish(AT + 40.0);
+    assert_eq!(
+        next,
+        GrantTransition::Advance {
+            from: AT + 10.0,
+            version
+        }
+    );
+    assert_eq!(m.bus.seq, before + 1, "one receipt write");
+    assert!(receipt.changes.is_empty(), "no repeated disappearance");
+
+    // Equal accounting after either history; different recorded changes.
+    let (_, direct) = omission(false);
+    assert_eq!(direct.accounting, lost.accounting);
+    assert_eq!(direct.digest, lost.digest);
+    assert_eq!(
+        direct.changes,
+        vec![Change {
+            job: BUILD,
+            from: Some((Phase::Released, Some(1))),
+            to: None,
+        }]
+    );
+}
+
+/// Current confirmation needs the resident version and bytes, not only the
+/// digest. The observed-settlement receipt carries the direct omission's
+/// digest: at the resident version it plans `Current` with its own changes,
+/// but the direct omission's `Current` plan refuses its bytes. That plan also
+/// refuses its own bytes rewritten under a new version, which a fresh plan
+/// replays as `Current` at that version without writing.
+#[test]
+fn current_confirmation_needs_the_resident_version_and_bytes() {
+    let (mut m, lost) = omission(false);
+    let resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    let snap = m.snapshot(AT + 20.0);
+    let current = plan(&binding(), &snap, Some(&resident)).unwrap();
+    assert_eq!(
+        current.transition,
+        GrantTransition::Current {
+            version: resident.version
+        }
+    );
+    assert_eq!(current.receipt, lost);
+    assert_eq!(
+        confirm(&current, &[], std::slice::from_ref(&resident)).unwrap(),
+        lost
+    );
+
+    // Changed bytes at the resident version, under the same digest.
+    let (s, observed) = omission(true);
+    assert_eq!(observed.digest, lost.digest);
+    let mut changed = resident.clone();
+    changed.value = s.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap().value;
+    assert_ne!(changed.value, resident.value);
+    assert_eq!(
+        confirm(&current, &[], std::slice::from_ref(&changed)).unwrap_err(),
+        GrantError::ReadbackMismatch(GRANTS_RECEIPT_KEY.into())
+    );
+    let other = plan(&binding(), &snap, Some(&changed)).unwrap();
+    assert_eq!(other.transition, current.transition);
+    assert_eq!(other.receipt, observed);
+    assert_ne!(other.receipt.changes, lost.changes);
+    assert_eq!(
+        confirm(&other, &[], std::slice::from_ref(&changed)).unwrap(),
+        observed
+    );
+
+    // Identical bytes under a new version.
+    let before = m.bus.seq;
+    let same = resident.value.clone();
+    m.bus.put(RECEIPTS, GRANTS_RECEIPT_KEY, same);
+    let rewritten = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    assert_eq!(rewritten.value, resident.value);
+    assert!(rewritten.version > resident.version);
+    assert_eq!(
+        confirm(&current, &[], std::slice::from_ref(&rewritten)).unwrap_err(),
+        GrantError::ReadbackMismatch(GRANTS_RECEIPT_KEY.into())
+    );
+    let (transition, replay) = m.publish(AT + 30.0);
+    assert_eq!(
+        transition,
+        GrantTransition::Current {
+            version: rewritten.version
+        }
+    );
+    assert_eq!(replay, lost);
+    assert_eq!(m.bus.seq, before + 1, "only the rewrite was written");
+}
