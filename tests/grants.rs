@@ -2641,3 +2641,97 @@ fn initial_and_advance_receipts_confirm_shared_omission_until_complete_acquisiti
         conflict_membership_plan(&mut m, &p);
     }
 }
+
+// External capacity is already in encoded units. Only agent quantities
+// must be whole slots, so memory can reach the exact encoding boundary.
+fn summed_memory_model(external: u64) -> Model {
+    let mut m = Model::new(2);
+    set_external_memory(&mut m, external, 2);
+    m.dispatch(BUILD, None, &[("cpu", 1.0), ("mem", 3_000_000.0)]);
+    m.grant(BUILD, 1, 11);
+    m
+}
+
+fn set_external_memory(m: &mut Model, external: u64, generation: u64) {
+    let cap = format!(
+        r#"{{"schema":"lineup.capacity-cut.v1","generation":{generation},"valid_until":1796170000,"installed":{{"agent":{},"cpu":{},"mem":{}}},"external":{{"agent":0,"cpu":0,"mem":{external}}},"ram_budget":32768,"reserve_after":30}}"#,
+        2 * U,
+        12 * U,
+        4_000_000 * U
+    );
+    m.bus.put(SCHED, "meta/ranked-capacity", cap);
+}
+
+#[test]
+fn whole_memory_oversubscription_replays_and_the_next_whole_unit_overflows() {
+    let census = census_of(&[BUILD]);
+    let mut m = summed_memory_model(1_194_303 * U);
+    let snapshot = account_both(&m, &census).unwrap();
+    let a = &snapshot.accounting;
+    assert_eq!(a.original_demand["mem"], 3_000_000 * U);
+    assert_eq!(a.external["mem"], 1_194_303 * U);
+    assert_eq!(a.measured["mem"], 4_294_966_272);
+    assert_eq!(a.oversubscribed, ["mem"]);
+    let (transition, receipt) = m.publish(AT);
+    assert_eq!(transition, GrantTransition::Initial);
+    assert_eq!(receipt.accounting, *a);
+    let version = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap().version;
+    let seq = m.bus.seq;
+    assert_eq!(
+        m.publish(AT + 1.0),
+        (GrantTransition::Current { version }, receipt)
+    );
+    assert_eq!(m.bus.seq, seq);
+
+    // An otherwise identical first acquisition cannot produce a writing plan.
+    let over = summed_memory_model(1_194_304 * U);
+    assert_eq!(
+        account_both(&over, &census).unwrap_err(),
+        GrantError::Overflow
+    );
+    assert!(over.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).is_none());
+}
+
+#[test]
+fn exact_memory_limit_round_trips_and_one_more_unit_preserves_the_receipt() {
+    let census = census_of(&[BUILD]);
+    let max = u64::from(u32::MAX);
+    let external = max - 3_000_000 * U;
+    let mut m = summed_memory_model(external - 1);
+    let (_, first) = m.publish(AT - 1.0);
+    assert_eq!(first.accounting.measured["mem"], max - 1);
+    let prior = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    set_external_memory(&mut m, external, 3);
+    let exact = account_both(&m, &census).unwrap();
+    assert_eq!(exact.accounting.measured["mem"], max);
+    assert_eq!(exact.accounting.oversubscribed, ["mem"]);
+    let (transition, receipt) = m.publish(AT);
+    assert_eq!(
+        transition,
+        GrantTransition::Advance {
+            from: AT - 1.0,
+            version: prior.version
+        }
+    );
+    assert_eq!(receipt.accounting, exact.accounting);
+    let saved = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    let version = saved.version;
+    let seq = m.bus.seq;
+    assert_eq!(
+        m.publish(AT + 1.0),
+        (GrantTransition::Current { version }, receipt.clone())
+    );
+    assert_eq!(m.bus.seq, seq);
+
+    set_external_memory(&mut m, external + 1, 4);
+    assert_eq!(account_both(&m, &census).unwrap_err(), GrantError::Overflow);
+    let resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    assert_eq!(resident, saved);
+    assert_eq!(GrantReceipt::parse(&resident.value).unwrap(), receipt);
+
+    // Once the sum is encodable again the same predecessor still permits an advance.
+    set_external_memory(&mut m, external - 1, 5);
+    let (next, recovered) = m.publish(AT + 2.0);
+    assert_eq!(next, GrantTransition::Advance { from: AT, version });
+    assert_eq!(recovered.accounting.measured["mem"], max - 1);
+}
