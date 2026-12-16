@@ -1451,3 +1451,317 @@ fn retired_weekly_head_above_current_seq_and_generation_binds_inactive_with_vers
             expected: Expected::Version(retired.version),
         }));
 }
+
+// Simulate the direct publisher's guarded write with independent source
+// records. No weekly input or live store participates in this fixture.
+struct CoverageStore {
+    input: Acquisition,
+    caller: CallerAcquisition,
+    receipt: Option<Record>,
+    seq: u64,
+}
+
+impl CoverageStore {
+    fn new(advance: bool) -> Self {
+        let mut store = Self {
+            input: acquisition(),
+            caller: caller(),
+            receipt: advance.then(|| committed(&planned(AT - 60.0, None).unwrap(), 500)),
+            seq: 500,
+        };
+        if advance {
+            for index in 0..4 {
+                store.republish(index);
+            }
+        }
+        store
+    }
+
+    fn markers(&self) -> impl Iterator<Item = &Record> {
+        self.input.before.iter().chain(self.caller.before.iter())
+    }
+
+    fn read_plan(&self) -> Plan {
+        let b = binding();
+        let stage = produce(&b, &self.input).unwrap();
+        let caller = caller_snapshot(&b, &self.caller).unwrap();
+        let p = plan(&b, &stage, &caller, self.receipt.as_ref()).unwrap();
+        assert_eq!(p.guards.len(), 5);
+        assert_eq!(self.markers().count(), 4);
+        let expected = self
+            .receipt
+            .as_ref()
+            .map_or(Expected::Absent, |r| Expected::Version(r.version));
+        assert!(p.guards.contains(&Guard {
+            namespace: STAGE.into(),
+            key: RECEIPT_KEY.into(),
+            expected
+        }));
+        let tx = p.transaction(None);
+        for row in self.markers() {
+            let guard = Guard {
+                namespace: row.namespace.clone(),
+                key: row.key.clone(),
+                expected: Expected::Version(row.version),
+            };
+            assert!(p.guards.contains(&guard));
+            let wire = format!(
+                r#"{{"namespace":"{}","key":[{}],"expected":{{"Version":{}}}}}"#,
+                row.namespace,
+                key_bytes(&row.key),
+                row.version
+            );
+            assert_eq!(tx.matches(&wire).count(), 1);
+        }
+        p
+    }
+
+    // Advance one key, keeping its bytes unchanged and both reads coherent.
+    fn republish(&mut self, index: usize) {
+        self.seq += 1;
+        if index < self.input.before.len() {
+            self.input.before[index].version = self.seq;
+            self.input.after[index].version = self.seq;
+        } else {
+            assert_eq!(index, self.input.before.len());
+            self.caller.before.as_mut().unwrap().version = self.seq;
+            self.caller.after.as_mut().unwrap().version = self.seq;
+        }
+    }
+
+    fn commit(&mut self, p: &Plan) -> Option<u64> {
+        for g in &p.guards {
+            let observed = self
+                .markers()
+                .chain(self.receipt.iter())
+                .find(|row| row.namespace == g.namespace && row.key == g.key)
+                .map_or(Expected::Absent, |row| Expected::Version(row.version));
+            if observed != g.expected {
+                return None;
+            }
+        }
+        assert_eq!(p.puts.len(), 1);
+        self.seq += 1;
+        self.receipt = Some(committed(p, self.seq));
+        Some(self.seq)
+    }
+}
+
+#[test]
+fn direct_coverage_change_before_commit_requires_reacquisition() {
+    for advance in [false, true] {
+        for index in 0..4 {
+            let mut store = CoverageStore::new(advance);
+            let prior = store.receipt.clone();
+            let stale = store.read_plan();
+            assert_eq!(stale.receipt.previous, prior.as_ref().map(|r| r.version));
+            store.republish(index);
+            let seq = store.seq;
+            assert_eq!(store.commit(&stale), None);
+            assert_eq!(store.seq, seq);
+            assert_eq!(store.receipt, prior);
+
+            let fresh = store.read_plan();
+            assert_eq!(fresh.transition, stale.transition);
+            assert_ne!(fresh.receipt, stale.receipt);
+            let version = store.commit(&fresh).unwrap();
+            assert_eq!(version, seq + 1);
+            let row = store.receipt.unwrap();
+            assert_eq!(
+                confirm(&fresh, &[version], std::slice::from_ref(&row)).unwrap(),
+                fresh.receipt
+            );
+            assert_eq!(
+                confirm(&stale, &[version], &[row]).unwrap_err(),
+                PublishError::ReadbackMismatch(RECEIPT_KEY.into())
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_coverage_change_after_commit_preserves_exact_confirmation() {
+    for advance in [false, true] {
+        for index in 0..4 {
+            let mut store = CoverageStore::new(advance);
+            let p = store.read_plan();
+            let version = store.commit(&p).unwrap();
+            store.republish(index);
+            assert_eq!(store.seq, version + 1);
+            let mut row = store.receipt.unwrap();
+            assert_eq!(
+                confirm(&p, &[version], std::slice::from_ref(&row)).unwrap(),
+                p.receipt
+            );
+            row.version = store.seq;
+            assert_eq!(
+                confirm(&p, &[version], &[row]).unwrap_err(),
+                PublishError::ReadbackMismatch(RECEIPT_KEY.into())
+            );
+        }
+    }
+}
+
+// Model a producer exposing a changed profile before republishing coverage.
+// The digest records the difference, but only coverage fences the write.
+#[test]
+fn quota_state_digest_distinguishes_reads_that_share_publication_guards() {
+    let b = binding();
+    let stage = produce(&b, &acquisition()).unwrap();
+    let mut input = caller();
+    let before = caller_snapshot(&b, &input).unwrap();
+    input.rows[0] = state_row("p1", false, 105);
+    let changed = caller_snapshot(&b, &input).unwrap();
+    assert_eq!(before.open_profiles(), ["p1", "p3"]);
+    assert_eq!(changed.open_profiles(), ["p3"]);
+    assert_eq!(before.version, changed.version);
+
+    input.after.as_mut().unwrap().version = 107;
+    assert_eq!(
+        caller_snapshot(&b, &input).unwrap_err(),
+        BindError::CallerMoved
+    );
+    input.before = input.after.clone();
+    let refreshed = caller_snapshot(&b, &input).unwrap();
+
+    let resident = committed(&planned(AT - 60.0, None).unwrap(), 104);
+    for prior in [None, Some(&resident)] {
+        let old = plan(&b, &stage, &before, prior).unwrap();
+        let new = plan(&b, &stage, &changed, prior).unwrap();
+        assert_eq!(old.guards, new.guards);
+        assert_eq!(old.receipt.digest, new.receipt.digest);
+        assert_ne!(old.receipt.caller_digest, new.receipt.caller_digest);
+
+        // Matching guards do not make the two committed values interchangeable.
+        let row = committed(&old, 106);
+        assert_eq!(
+            confirm(&old, &[106], std::slice::from_ref(&row)).unwrap(),
+            old.receipt
+        );
+        assert_eq!(
+            confirm(&new, &[106], &[row]).unwrap_err(),
+            PublishError::ReadbackMismatch(RECEIPT_KEY.into())
+        );
+
+        let fresh = plan(&b, &stage, &refreshed, prior).unwrap();
+        let mut expected = old.guards.clone();
+        let marker = expected
+            .iter_mut()
+            .find(|g| g.namespace == QUOTA && g.key == QUOTA_STATE_COVERAGE_KEY)
+            .unwrap();
+        assert_eq!(marker.expected, Expected::Version(before.version));
+        marker.expected = Expected::Version(107);
+        assert_eq!(fresh.guards, expected);
+        assert_eq!(fresh.receipt.caller_version, 107);
+    }
+}
+
+// The quota owner may expose a changed profile with or without republishing
+// its state coverage. This fixture drives both cases through the simulated
+// commit and infers neither order for the live owner. With coverage unchanged,
+// the plan read before the change still commits its superseded caller digest
+// and that receipt stands for the pass. An advanced coverage version refuses
+// that plan without a receipt write, and a reacquired plan publishes.
+#[test]
+fn direct_profile_change_is_fenced_only_by_quota_state_coverage() {
+    let b = binding();
+    let mismatch = PublishError::ReadbackMismatch(RECEIPT_KEY.into());
+    for advance in [false, true] {
+        for republished in [false, true] {
+            let mut store = CoverageStore::new(advance);
+            let prior = store.receipt.clone();
+            let stale = store.read_plan();
+            let transition = match &prior {
+                None => Transition::Initial,
+                Some(row) => Transition::Advance {
+                    from: AT - 60.0,
+                    version: row.version,
+                },
+            };
+            assert_eq!(stale.transition, transition);
+            assert_eq!(
+                caller_snapshot(&b, &store.caller).unwrap().open_profiles(),
+                ["p1", "p3"]
+            );
+
+            // The owner closes p1 at a fresh row version.
+            store.seq += 1;
+            store.caller.rows[0] = state_row("p1", false, store.seq);
+            if republished {
+                // A read whose coverage reads straddle the republication refuses.
+                let mut straddled = store.caller.clone();
+                store.republish(3);
+                straddled.after = store.caller.after.clone();
+                assert_eq!(
+                    caller_snapshot(&b, &straddled).unwrap_err(),
+                    BindError::CallerMoved
+                );
+            }
+            let changed = caller_snapshot(&b, &store.caller).unwrap();
+            assert_eq!(changed.open_profiles(), ["p3"]);
+            assert_eq!(
+                changed.version == stale.receipt.caller_version,
+                !republished
+            );
+            assert_ne!(changed.digest(), stale.receipt.caller_digest);
+
+            let fresh = store.read_plan();
+            assert_eq!(fresh.transition, stale.transition);
+            assert_eq!(fresh.receipt.digest, stale.receipt.digest);
+            assert_eq!(fresh.receipt.caller_digest, changed.digest());
+            let mut guards = stale.guards.clone();
+            guards
+                .iter_mut()
+                .find(|g| g.namespace == QUOTA && g.key == QUOTA_STATE_COVERAGE_KEY)
+                .unwrap()
+                .expected = Expected::Version(changed.version);
+            assert_eq!(fresh.guards, guards);
+            assert_eq!(fresh.guards == stale.guards, !republished);
+
+            let seq = store.seq;
+            let (won, lost) = if republished {
+                // No stale receipt write after the coverage advance.
+                assert_eq!(store.commit(&stale), None);
+                assert_eq!(store.seq, seq);
+                assert_eq!(store.receipt, prior);
+                assert_eq!(store.read_plan(), fresh);
+                (&fresh, &stale)
+            } else {
+                (&stale, &fresh)
+            };
+            let version = store.commit(won).unwrap();
+            assert_eq!(version, seq + 1);
+            let row = store.receipt.clone().unwrap();
+            assert_eq!(
+                confirm(won, &[version], std::slice::from_ref(&row)).unwrap(),
+                won.receipt
+            );
+            let mut bytes = row.clone();
+            bytes.value.push(b' ');
+            let mut moved = row.clone();
+            moved.version += 1;
+            for (p, read) in [(lost, &row), (won, &bytes), (won, &moved)] {
+                assert_eq!(
+                    confirm(p, &[version], std::slice::from_ref(read)).unwrap_err(),
+                    mismatch
+                );
+            }
+
+            if !republished {
+                // The fresh plan conflicts on the receipt it read, and its pass
+                // clock cannot replace the superseded receipt.
+                assert_eq!(store.commit(&fresh), None);
+                assert_eq!(store.seq, version);
+                assert_eq!(store.receipt.as_ref(), Some(&row));
+                let stage = produce(&b, &store.input).unwrap();
+                assert_eq!(
+                    plan(&b, &stage, &changed, Some(&row)).unwrap_err(),
+                    PublishError::StaleOrRepeated {
+                        resident: AT,
+                        at: AT
+                    }
+                );
+            }
+        }
+    }
+}
