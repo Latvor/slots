@@ -3417,3 +3417,230 @@ fn retired_weekly_counter_restarts_preserve_another_members_deadline() {
         }
     }
 }
+
+// An armed head rejects a regressed sequence or generation, and different
+// evidence at its bound sequence, for small bounds and for distinct bounds
+// whose neighbours binary64 rounds onto them. The failed refresh has already
+// retired the cached pass, which stays retired and refuses older reloads. A
+// corrected retry at the same revision binds beside the peer's override,
+// guards each exact version, refuses the first deadline and is reused.
+#[test]
+fn armed_override_rejections_retire_the_pass_until_a_corrected_same_revision_retry() {
+    let b = binding();
+    let now = clock(AT_US);
+    let deadline = AT_US + 60;
+    let peer_deadline = AT_US + 120;
+    let reset = AT_US + 8_000_000;
+    let (obs, head) = weekly_rows("p1", AT_US, reset, deadline);
+    let (mut peer, mut peer_head) = weekly_rows("p2", AT_US, AT_US + 9_000_000, peer_deadline);
+    peer.version = 21;
+    peer_head.version = 22;
+    let high = 1_u64 << 53;
+    for (seq, generation) in [(1, 17), (high + 4, high + 8)] {
+        let armed = change(
+            &change(
+                &head,
+                r#""bound_obs_seq":1"#,
+                &format!(r#""bound_obs_seq":{seq}"#),
+            ),
+            r#""bound_generation":17"#,
+            &format!(r#""bound_generation":{generation}"#),
+        );
+        let observation = |s: u64, g: u64, version| {
+            let mut row = change(
+                &change(&obs, r#""obs_seq":2"#, &format!(r#""obs_seq":{s}"#)),
+                r#""reset_generation":17"#,
+                &format!(r#""reset_generation":{g}"#),
+            );
+            row.version = version;
+            row
+        };
+        let records = |revision, row: &Record| -> Result<PassRecords, BindError> {
+            let mut r = pass_records(revision);
+            r.stage.pools.truncate(1);
+            r.weekly = Some(WeeklySnapshot::bind(
+                &b,
+                now,
+                &[
+                    weekly_read("p2", &peer, Some(&peer_head)),
+                    weekly_read("p1", row, Some(&armed)),
+                ],
+            )?);
+            Ok(r)
+        };
+        let at_bound = observation(seq, generation, 402);
+        for bad in [
+            observation(seq - 1, generation, 402),
+            observation(seq + 1, generation - 1, 402),
+            observation(seq, generation + 1, 402),
+            change(&at_bound, &"a".repeat(64), &"b".repeat(64)),
+            change(&at_bound, &reset.to_string(), &(reset + 1).to_string()),
+        ] {
+            for (s, g, active) in [
+                (seq, generation, true),
+                (seq + 1, generation, true),
+                (seq + 1, generation + 1, false),
+            ] {
+                let cache = PassCache::new(b.clone(), "inputs").unwrap();
+                let old = cache
+                    .get_or_load(501, now, |_| {
+                        records(501, &observation(seq, generation, 401))
+                    })
+                    .unwrap();
+                old.plan(None, now).unwrap();
+                let failed = cache.get_or_load(502, now, |_| {
+                    assert_eq!(old.plan(None, now).unwrap_err(), PublishError::PassReplaced);
+                    records(502, &bad)
+                });
+                assert_eq!(
+                    failed.unwrap_err(),
+                    BindError::Malformed {
+                        key: armed.key.clone(),
+                        reason: "inconsistent override evidence"
+                    }
+                );
+                let retired = || {
+                    assert_eq!(old.plan(None, now).unwrap_err(), PublishError::PassReplaced);
+                    assert_eq!(
+                        cache.get_or_load(501, now, |_| unreachable!()).unwrap_err(),
+                        BindError::CallerMoved
+                    );
+                };
+                retired();
+                let corrected = observation(s, g, 403);
+                let pass = cache
+                    .get_or_load(502, now, |_| records(502, &corrected))
+                    .unwrap();
+                retired();
+                let windows = pass.weekly.as_ref().unwrap().windows();
+                let h = &windows["p1"];
+                assert_eq!(
+                    (h.observation_sequence, h.generation, h.override_active),
+                    (s, g, active)
+                );
+                assert_eq!(
+                    h.effective_deadline_us,
+                    if active { deadline } else { reset }
+                );
+                assert!(windows["p2"].override_active);
+                let cutoff = if active { deadline } else { peer_deadline };
+                let plan = pass.plan(None, clock(cutoff - 1)).unwrap();
+                assert_eq!(
+                    pass.plan(None, clock(cutoff)).unwrap_err(),
+                    PublishError::CallerClock
+                );
+                assert_eq!(plan.guards.len(), 10);
+                for row in [&corrected, &armed, &peer, &peer_head] {
+                    assert!(plan.guards.contains(&Guard {
+                        namespace: QUOTA.into(),
+                        key: row.key.clone(),
+                        expected: Expected::Version(row.version)
+                    }));
+                }
+                assert!(plan.guards.contains(&Guard {
+                    namespace: STAGE.into(),
+                    key: "inputs".into(),
+                    expected: Expected::Version(502)
+                }));
+                let hit = cache.get_or_load(502, now, |_| unreachable!()).unwrap();
+                assert!(std::sync::Arc::ptr_eq(&pass, &hit));
+            }
+        }
+    }
+}
+
+// An armed head pins the exact observation at its bound sequence. A later
+// observation may change the digest without starting a new reset period.
+#[test]
+fn armed_override_retry_distinguishes_equal_and_successor_observations() {
+    let b = binding();
+    let now = clock(AT_US);
+    let reset = AT_US + 8_000_000;
+    let deadline = AT_US + 120;
+    let (obs, head) = weekly_rows("p1", AT_US, reset, deadline);
+    let seq = 1_u64 << 53;
+    let obs = change(&obs, r#""obs_seq":2"#, &format!(r#""obs_seq":{seq}"#));
+    let head = change(
+        &head,
+        r#""bound_obs_seq":1"#,
+        &format!(r#""bound_obs_seq":{seq}"#),
+    );
+    let load = |revision, row: &Record| {
+        let mut r = pass_records(revision);
+        r.stage.pools.truncate(1);
+        r.stage.pools[0].profiles.truncate(1);
+        r.weekly = Some(WeeklySnapshot::bind(
+            &b,
+            now,
+            &[weekly_read("p1", row, Some(&head))],
+        )?);
+        Ok(r)
+    };
+    for (mut conflict, active, expected_reset) in [
+        (change(&obs, &"a".repeat(64), &"b".repeat(64)), true, reset),
+        (
+            change(&obs, r#""reset_generation":17"#, r#""reset_generation":18"#),
+            false,
+            reset,
+        ),
+        (
+            change(&obs, &reset.to_string(), &(reset + 1).to_string()),
+            false,
+            reset + 1,
+        ),
+    ] {
+        let cache = PassCache::new(b.clone(), "inputs").unwrap();
+        let old = cache.get_or_load(501, now, |_| load(501, &obs)).unwrap();
+        old.plan(None, now).unwrap();
+        conflict.version = 401;
+        let failed = cache.get_or_load(502, now, |_| load(502, &conflict));
+        assert_eq!(
+            failed.unwrap_err(),
+            BindError::Malformed {
+                key: head.key.clone(),
+                reason: "inconsistent override evidence",
+            }
+        );
+        assert_eq!(old.plan(None, now).unwrap_err(), PublishError::PassReplaced);
+
+        assert_eq!(
+            cache.get_or_load(501, now, |_| unreachable!()).unwrap_err(),
+            BindError::CallerMoved
+        );
+        // These adjacent sequences compare equal if rounded to binary64.
+        let mut next = change(&conflict, &seq.to_string(), &(seq + 1).to_string());
+        next.version = 402;
+        let retry = cache.get_or_load(502, now, |_| load(502, &next)).unwrap();
+        let h = &retry.weekly.as_ref().unwrap().windows()["p1"];
+        assert_eq!(
+            (h.observation_sequence, h.raw_reset_us),
+            (seq + 1, expected_reset)
+        );
+        assert_eq!(h.override_active, active);
+        assert_eq!(
+            h.effective_deadline_us,
+            if active { deadline } else { expected_reset }
+        );
+        let plan = retry.plan(None, now).unwrap();
+        assert!(plan.guards.contains(&Guard {
+            namespace: STAGE.into(),
+            key: "inputs".into(),
+            expected: Expected::Version(502)
+        }));
+        for row in [&head, &next] {
+            assert!(plan.guards.contains(&Guard {
+                namespace: QUOTA.into(),
+                key: row.key.clone(),
+                expected: Expected::Version(row.version)
+            }));
+        }
+        assert_eq!(
+            retry.plan(None, clock(deadline)),
+            if active {
+                Err(PublishError::CallerClock)
+            } else {
+                Ok(plan)
+            }
+        );
+    }
+}
