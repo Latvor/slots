@@ -774,6 +774,148 @@ fn restart_after_receipt_loss_republishes_initial_without_its_history() {
     assert_eq!(m.bus.seq, seq);
 }
 
+/// Running jobs in the receipt capacity fixture.
+const CAPACITY_JOBS: u64 = 1000;
+/// Largest five-digit read sequence; the next one serializes a byte longer.
+const FITTING_SEQ: u64 = 99_999;
+
+/// Scheduler rows of `CAPACITY_JOBS` running opted-in jobs, read at
+/// `FITTING_SEQ`. Each job demands its agent unit and eight long-named compute
+/// lanes, which bring the receipt near its bound. `pad` further holder bytes
+/// are spread over the requesters; each adds exactly one receipt byte.
+fn capacity_model(pad: usize) -> Model {
+    let jobs = CAPACITY_JOBS as usize;
+    let lanes: Vec<String> = (0..8)
+        .map(|k| format!("fixture-lane-{k:02}-{}", "n".repeat(207)))
+        .collect();
+    let mut demand: Vec<(&str, u64)> = vec![("agent", 1)];
+    demand.extend(lanes.iter().map(|l| (l.as_str(), 1)));
+    let installed: Vec<(&str, u64)> = demand
+        .iter()
+        .map(|&(k, n)| (k, n * U * CAPACITY_JOBS))
+        .collect();
+    let external: Vec<(&str, u64)> = demand.iter().map(|&(k, _)| (k, 0)).collect();
+    let capacity = format!(
+        r#"{{"schema":"lineup.capacity-cut.v1","generation":1,"valid_until":1796170000,"installed":{},"external":{}}}"#,
+        vector_json(&installed),
+        vector_json(&external)
+    );
+    let mut m = Model::default();
+    m.bus.put(SCHED, "meta/ranked-capacity", capacity);
+    let uses = vector_json(&demand);
+    let share = vector_json(&[("agent", U)]);
+    for (i, id) in (1..=CAPACITY_JOBS).enumerate() {
+        let extra = pad / jobs + usize::from(i < pad % jobs);
+        let holder = format!("agent-{id:04}-{}", "h".repeat(extra));
+        let ticket = format!(
+            r#"{{"id":{id},"label":"fixture build","priority":0,"enqueued_at":{AT},"plan_reservation_id":null,"state":"running","uses":{uses},"requester_share":{{"requester":{{"holder":"{holder}","pid":{},"ctime":{}}},"share":{share}}}}}"#,
+            10_000 + id,
+            1_796_159_000 + id
+        );
+        let launch = format!(
+            r#"{{"ticket_id":{id},"state":"running","lease_generation":1,"fence_ctime":{}}}"#,
+            1_796_159_500 + id
+        );
+        m.bus.put(SCHED, &format!("ticket/{id}"), ticket);
+        m.bus.put(SCHED, &format!("launch/{id}"), launch);
+    }
+    // Writes to other namespaces advance the shared sequence the host reads at.
+    assert!(m.bus.seq < FITTING_SEQ);
+    m.bus.seq = FITTING_SEQ;
+    m
+}
+
+/// One host pass over the capacity fixture, verified against its running census.
+fn census_snapshot(m: &Model, at: f64) -> GrantSnapshot {
+    let census = RunningCensus {
+        count: CAPACITY_JOBS,
+        keys_digest: running_keys_digest((1..=CAPACITY_JOBS).map(|id| format!("ticket/{id}"))),
+    };
+    let snap = account_with_running_census(&binding(), &m.acquire(at), &census).unwrap();
+    check_invariants(&snap.accounting);
+    snap
+}
+
+/// The receipt bound is inclusive and shared by planning and decoding. A
+/// census-verified pass over 1000 running jobs at read sequence 99_999
+/// publishes exactly `MAX_RECEIPT_BYTES`. That receipt's own commit moves the
+/// sequence to 100_000, one digit longer: with identical accounting a fresh
+/// `Initial` receipt is one byte over the bound and both `plan` and
+/// `GrantReceipt::parse` refuse it, while the surviving resident receipt keeps
+/// the pass `Current` and nothing is written.
+#[test]
+fn receipt_bound_is_inclusive_and_resident_receipt_stays_current_past_it() {
+    assert_eq!(MAX_RECEIPT_BYTES, 4 * 1024 * 1024);
+    // Every holder byte is one receipt byte: pad the requesters to the bound.
+    let probe = plan(&binding(), &census_snapshot(&capacity_model(0), AT), None).unwrap();
+    let gap = MAX_RECEIPT_BYTES
+        .checked_sub(probe.puts[0].value.len())
+        .expect("the unpadded fixture fits the bound");
+    // At most 200 more bytes per requester keeps every holder a valid name.
+    assert!(gap < 200 * CAPACITY_JOBS as usize);
+    let mut m = capacity_model(gap);
+
+    // Read sequence 99_999: exactly MAX_RECEIPT_BYTES is planned and decoded.
+    let fits = census_snapshot(&m, AT);
+    assert_eq!(fits.read_seq, FITTING_SEQ);
+    let jobs = &fits.accounting.jobs;
+    assert_eq!(jobs.len() as u64, CAPACITY_JOBS);
+    assert!(jobs.iter().all(|j| j.phase == Phase::Foreground));
+    let p = plan(&binding(), &fits, None).unwrap();
+    assert_eq!(p.transition, GrantTransition::Initial);
+    assert_eq!(p.puts[0].value.len(), MAX_RECEIPT_BYTES);
+    assert_eq!(GrantReceipt::parse(&p.puts[0].value).unwrap(), p.receipt);
+    let committed = m.bus.commit(&p.guards, &p.puts).unwrap();
+    let resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    let accepted = confirm(&p, &committed, std::slice::from_ref(&resident)).unwrap();
+    assert_eq!(accepted, p.receipt);
+    assert_eq!(resident.value, p.puts[0].value);
+
+    // The commit itself advances the read sequence to six digits; no
+    // scheduler row changes.
+    let longer = census_snapshot(&m, AT + 10.0);
+    assert_eq!(longer.read_seq, FITTING_SEQ + 1);
+    assert_eq!(resident.version, longer.read_seq);
+    assert_eq!(longer.accounting, fits.accounting, "accounting is equal");
+
+    // Without the resident receipt the same accounting is one byte over the
+    // bound: plan refuses, and so does decoding the receipt it would publish.
+    assert_eq!(
+        plan(&binding(), &longer, None).unwrap_err(),
+        GrantError::ReceiptTooLarge
+    );
+    let candidate = GrantReceipt {
+        at: longer.at,
+        read_seq: longer.read_seq,
+        ..accepted.clone()
+    };
+    let over = candidate.canonical().into_bytes();
+    assert_eq!(over.len(), MAX_RECEIPT_BYTES + 1);
+    assert_eq!(
+        GrantReceipt::parse(&over).unwrap_err(),
+        GrantError::ReceiptTooLarge
+    );
+
+    // With it, the longer sequence plans Current and writes nothing.
+    let seq = m.bus.seq;
+    let current = plan(&binding(), &longer, Some(&resident)).unwrap();
+    assert_eq!(
+        current.transition,
+        GrantTransition::Current {
+            version: resident.version
+        }
+    );
+    assert!(current.guards.is_empty() && current.puts.is_empty());
+    assert!(current.transaction(None).is_none());
+    assert_eq!(current.receipt, accepted);
+    assert_eq!(
+        confirm(&current, &[], std::slice::from_ref(&resident)).unwrap(),
+        accepted
+    );
+    assert_eq!(m.bus.seq, seq, "zero writes");
+    assert_eq!(m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY), Some(resident));
+}
+
 #[test]
 fn regrant_charges_original_again_and_releases_once_per_generation() {
     let mut m = Model::new(1);
