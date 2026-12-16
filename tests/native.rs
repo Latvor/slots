@@ -1765,3 +1765,125 @@ fn direct_profile_change_is_fenced_only_by_quota_state_coverage() {
         }
     }
 }
+
+// Exercise the direct planner with matching host-supplied clocks, independently
+// of the native acquisition checks. Only the two pass clocks are changed.
+#[test]
+fn matching_stage_clocks_must_yield_readable_receipts_or_refuse() {
+    let b = binding();
+    let mut stage = produce(&b, &acquisition()).unwrap();
+    let mut state = caller_snapshot(&b, &caller()).unwrap();
+    stage.at = -1.0;
+    state.at = -1.0;
+    assert_eq!(
+        plan(&b, &stage, &state, None).unwrap_err(),
+        PublishError::MalformedReceipt("receipt has no pass clock")
+    );
+
+    let mut zero_bytes = None;
+    for at in [-0.0_f64, 0.0, 1.0] {
+        stage.at = at;
+        state.at = at;
+        let first = plan(&b, &stage, &state, None).unwrap();
+        assert_eq!(first.transition, Transition::Initial);
+        assert_eq!(first.puts.len(), 1);
+        let row = committed(&first, 500);
+        let parsed = Receipt::parse(&row.value).unwrap();
+        assert_eq!(parsed.canonical().as_bytes(), row.value);
+        assert_eq!(
+            parsed,
+            confirm(&first, &[500], std::slice::from_ref(&row)).unwrap()
+        );
+        if at == 0.0 {
+            assert_eq!(parsed.at.to_bits(), 0.0_f64.to_bits());
+            assert_eq!(
+                zero_bytes.get_or_insert_with(|| row.value.clone()),
+                &row.value
+            );
+        } else {
+            assert_eq!(parsed.at, at);
+        }
+        let next = planned(AT, Some(&row)).unwrap();
+        assert_eq!(
+            next.transition,
+            Transition::Advance {
+                from: at,
+                version: 500
+            }
+        );
+        assert_eq!(Receipt::parse(&next.puts[0].value).unwrap(), next.receipt);
+        assert_eq!(next.receipt.previous, Some(500));
+    }
+}
+
+// A complete time window does not by itself supply a committed version.
+#[test]
+fn stable_zero_attestations_distinguish_binding_production_and_planning() {
+    let b = binding();
+    let state = caller_snapshot(&b, &caller()).unwrap();
+    let prior = committed(&planned(AT - 60.0, None).unwrap(), 500);
+    for source in Source::ALL {
+        let mut records = acquisition();
+        let mut input = bind(&b, &records).unwrap();
+        let namespace = b.namespace(source);
+        let key = Binding::coverage_key(source);
+        for read in [&mut records.before, &mut records.after] {
+            let row = read
+                .iter_mut()
+                .find(|r| r.namespace == namespace && r.key == key)
+                .unwrap();
+            row.version = 0;
+        }
+        assert_eq!(
+            bind_err(&records),
+            BindError::ZeroVersion {
+                namespace: namespace.into(),
+                key
+            }
+        );
+
+        for read in [&mut input.before, &mut input.after] {
+            let attestation = match source {
+                Source::Quota => &mut read.quota,
+                Source::Rotation => &mut read.rotation,
+                Source::Demand => &mut read.demand,
+            };
+            attestation.as_mut().unwrap().version = 0;
+        }
+        let stage = stage::produce(&input).unwrap();
+        assert!(stage.is_complete());
+        assert_eq!(stage.coverage[&source], Coverage::Covered);
+        assert_eq!(stage.versions[&source], 0);
+        for resident in [None, Some(&prior)] {
+            assert_eq!(
+                plan(&b, &stage, &state, resident).unwrap_err(),
+                PublishError::MissingCoverageVersion
+            );
+        }
+    }
+}
+
+#[test]
+fn native_receipt_predecessor_must_be_exactly_readable_before_advance() {
+    const LIMIT: u64 = 1 << 53;
+    let first = planned(AT, None).unwrap();
+    let mut row = committed(&first, LIMIT);
+    let next = planned(AT + 1.0, Some(&row)).unwrap();
+    let saved = committed(&next, LIMIT + 1);
+    let parsed = Receipt::parse(&saved.value).unwrap();
+    assert_eq!(parsed.previous, Some(LIMIT));
+    assert_eq!(
+        confirm(&next, &[LIMIT + 1], std::slice::from_ref(&saved)).unwrap(),
+        parsed
+    );
+
+    // A committed version becomes an encoded field only on the following write.
+    row.version = LIMIT + 1;
+    for prior in [&row, &saved] {
+        assert!(Receipt::parse(&prior.value).is_ok());
+        assert_eq!(
+            planned(AT + 2.0, Some(prior)).unwrap_err(),
+            PublishError::MalformedReceipt("receipt previous version is invalid")
+        );
+    }
+}
