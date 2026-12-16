@@ -2398,3 +2398,246 @@ fn newly_created_rows_are_outside_the_original_grant_guards() {
         }
     }
 }
+
+// ------------------------------------------------------- running census origin
+//
+// A running census is compared with the running tickets an acquisition
+// reached. It refuses a job lost after the expected keys were fixed, yet a
+// census derived from the same incomplete selection agrees with it. These
+// controls pin the current guarantee only: they do not decide who supplies an
+// independent census or whether such an omission may be published.
+
+/// A census derived after the same omission can agree with balanced but
+/// incomplete accounting. The expected keys must survive the selection.
+#[test]
+fn shared_omission_can_hide_a_charged_job_at_one_read_sequence() {
+    let mut m = membership_fixture(false);
+    m.dispatch(SECOND, Some(AGENT_B), &build_uses());
+    m.grant(SECOND, 1, 22);
+    let full = m.acquire(AT);
+    let expected = census_of(&[BUILD, SECOND]);
+    let checked = |a, c| account_with_running_census(&binding(), a, c);
+    let complete = checked(&full, &expected).unwrap();
+    check_invariants(&complete.accounting);
+    assert_eq!(complete.accounting.agents.occupied_agent_slots, 2);
+    assert_eq!(complete.accounting.agents.free, 0);
+    assert_eq!(complete.accounting.measured["cpu"], 8 * U);
+
+    let mut subset = full.clone();
+    let ticket = format!("ticket/{SECOND}");
+    let launch = format!("launch/{SECOND}");
+    subset
+        .rows
+        .retain(|row| row.key != ticket && row.key != launch);
+    assert_eq!(subset.rows.len() + 2, full.rows.len());
+    assert_eq!(
+        checked(&subset, &expected).unwrap_err(),
+        GrantError::RunningCensusMismatch {
+            expected_count: 2,
+            observed_count: 1
+        }
+    );
+
+    // Both tickets in this fixture are running. Recounting just the selected
+    // ticket rows loses the independent check even though the clock is unchanged.
+    let keys: Vec<_> = subset
+        .rows
+        .iter()
+        .filter(|row| row.key.starts_with("ticket/"))
+        .map(|row| row.key.as_str())
+        .collect();
+    let recounted = RunningCensus {
+        count: keys.len() as u64,
+        keys_digest: running_keys_digest(&keys),
+    };
+    assert_eq!(recounted, census_of(&[BUILD]));
+    let partial = checked(&subset, &recounted).unwrap();
+    assert_eq!(partial, account(&binding(), &subset).unwrap());
+    assert_eq!(partial.read_seq, complete.read_seq);
+    assert_eq!(partial.at, complete.at);
+    check_invariants(&partial.accounting);
+    assert!(partial.accounting.job(SECOND).is_none());
+    assert_eq!(partial.accounting.agents.occupied_agent_slots, 1);
+    assert_eq!(partial.accounting.agents.free, 1);
+    assert_eq!(partial.accounting.measured["cpu"], 4 * U);
+}
+
+#[test]
+fn running_census_checks_count_and_key_digest_independently() {
+    let m = membership_fixture(false);
+    let rows = m.acquire(AT);
+    let expected = census_of(&[BUILD]);
+    let checked = |c: &RunningCensus| account_with_running_census(&binding(), &rows, c);
+    assert_eq!(
+        checked(&expected).unwrap(),
+        account(&binding(), &rows).unwrap()
+    );
+
+    let wrong_key = census_of(&[SECOND]);
+    assert_eq!(wrong_key.count, expected.count);
+    assert_ne!(wrong_key.keys_digest, expected.keys_digest);
+    assert_eq!(
+        checked(&wrong_key).unwrap_err(),
+        GrantError::RunningCensusMismatch {
+            expected_count: 1,
+            observed_count: 1
+        }
+    );
+
+    let wrong_count = RunningCensus {
+        count: 2,
+        ..expected
+    };
+    assert_eq!(
+        checked(&wrong_count).unwrap_err(),
+        GrantError::RunningCensusMismatch {
+            expected_count: 2,
+            observed_count: 1
+        }
+    );
+}
+
+#[test]
+fn running_census_includes_released_compute_even_when_slot_totals_match() {
+    let mut m = released_model();
+    m.dispatch(10, None, &build_uses());
+    m.grant(10, 1, 22);
+    let all = m.acquire(AT);
+    // Independent SHA-256 of ["ticket/10","ticket/7"] in lexical key order.
+    // Job 7 released its agent unit but its payload still holds compute.
+    let expected = RunningCensus {
+        count: 2,
+        keys_digest: "02d97f902af6aad0031e3073f28b22dcc896c366d7a48b13b6f2017a0f83d462".into(),
+    };
+    assert_eq!(
+        running_keys_digest(["ticket/7", "ticket/10", "ticket/7"]),
+        expected.keys_digest
+    );
+    let full = account_with_running_census(&binding(), &all, &expected).unwrap();
+    let a = &full.accounting;
+    assert_eq!(a.job(BUILD).unwrap().phase, Phase::Released);
+    assert_eq!(a.retained_compute_grants, 1);
+    assert_eq!(a.agents.sleeping_handed_off_agents, 1);
+
+    let mut partial = all.clone();
+    partial
+        .rows
+        .retain(|r| !matches!(r.key.as_str(), "ticket/7" | "launch/7" | "task-grant/7"));
+    assert_eq!(all.rows.len(), partial.rows.len() + 3);
+    assert_eq!(
+        account_with_running_census(&binding(), &partial, &expected).unwrap_err(),
+        GrantError::RunningCensusMismatch {
+            expected_count: 2,
+            observed_count: 1,
+        }
+    );
+
+    // If the host loses job 7 from both inputs, the two subsets agree.
+    let subset = account_with_running_census(&binding(), &partial, &census_of(&[10])).unwrap();
+    assert_eq!(full.read_seq, subset.read_seq);
+    let b = &subset.accounting;
+    assert_eq!(a.agents.occupied_agent_slots, b.agents.occupied_agent_slots);
+    assert_eq!(a.agents.free, b.agents.free);
+    assert_eq!(b.agents.sleeping_handed_off_agents, 0);
+    assert_eq!(b.retained_compute_grants, 0);
+    assert_eq!(a.measured["cpu"] - b.measured["cpu"], 4 * U);
+    assert_eq!(a.measured["mem"] - b.measured["mem"], 2 * U);
+}
+
+/// A host that loses a charged job from both its rows and its census
+/// publishes the understated accounting. Whether the plan creates the first
+/// receipt or advances a resident one, it guards none of the lost job's rows,
+/// then commits and confirms one occupied agent slot at the read sequence where
+/// the complete read finds two. A later complete acquisition, checked against
+/// the complete census, advances that receipt and restores the job, after
+/// which the understated plan cannot land again.
+#[test]
+fn initial_and_advance_receipts_confirm_shared_omission_until_complete_acquisition() {
+    for advance in [false, true] {
+        let case = format!("advance={advance}");
+        let mut m = membership_fixture(advance);
+        m.dispatch(SECOND, Some(AGENT_B), &build_uses());
+        m.grant(SECOND, 1, 22);
+        let expected = census_of(&[BUILD, SECOND]);
+        let full = m.acquire(AT);
+        let complete = account_with_running_census(&binding(), &full, &expected).unwrap();
+        check_invariants(&complete.accounting);
+        assert_eq!(complete.accounting.agents.occupied_agent_slots, 2);
+
+        // Job 8 leaves the rows and the census together.
+        let ticket = format!("ticket/{SECOND}");
+        let launch = format!("launch/{SECOND}");
+        let mut reduced = full.clone();
+        reduced.rows.retain(|r| r.key != ticket && r.key != launch);
+        assert_eq!(full.rows.len(), reduced.rows.len() + 2);
+        assert_eq!(
+            account_with_running_census(&binding(), &reduced, &expected).unwrap_err(),
+            GrantError::RunningCensusMismatch {
+                expected_count: 2,
+                observed_count: 1,
+            },
+            "{case}"
+        );
+        let understated =
+            account_with_running_census(&binding(), &reduced, &census_of(&[BUILD])).unwrap();
+        check_invariants(&understated.accounting);
+        assert_eq!(understated.read_seq, complete.read_seq);
+
+        let p = membership_plan(&m, &understated, advance);
+        assert!(
+            p.guards.iter().all(|g| g.key != ticket && g.key != launch),
+            "{case}"
+        );
+        confirm_membership_plan(&mut m, &p);
+        let resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+        let receipt = GrantReceipt::parse(&resident.value).unwrap();
+        assert_eq!(receipt, p.receipt, "{case}");
+        assert_eq!(receipt.read_seq, full.read_seq);
+        assert_eq!(receipt.accounting, understated.accounting);
+        assert_eq!(
+            receipt.changes,
+            vec![Change {
+                job: BUILD,
+                from: advance.then_some((Phase::Waiting, None)),
+                to: Some((Phase::Foreground, Some(1))),
+            }],
+            "{case}"
+        );
+        let a = &receipt.accounting;
+        assert!(a.job(SECOND).is_none(), "{case}");
+        assert_eq!(a.agents.occupied_agent_slots, 1, "{case}");
+        assert_eq!(a.agents.free, 1, "{case}");
+        assert_eq!(a.measured["cpu"], 4 * U, "{case}");
+
+        // A complete acquisition after that commit restores job 8.
+        let fresh = m.acquire(AT + 10.0);
+        assert!(fresh.read_seq > full.read_seq);
+        let corrected = account_with_running_census(&binding(), &fresh, &expected).unwrap();
+        assert_eq!(corrected.accounting, complete.accounting, "{case}");
+        let fix = plan(&binding(), &corrected, Some(&resident)).unwrap();
+        assert_eq!(
+            fix.transition,
+            GrantTransition::Advance {
+                from: AT,
+                version: resident.version,
+            },
+            "{case}"
+        );
+        assert_eq!(fix.receipt.previous, Some(resident.version));
+        assert_eq!(
+            fix.receipt.changes,
+            vec![Change {
+                job: SECOND,
+                from: None,
+                to: Some((Phase::Foreground, Some(1))),
+            }],
+            "{case}"
+        );
+        confirm_membership_plan(&mut m, &fix);
+        let a = &fix.receipt.accounting;
+        assert_eq!(a.agents.occupied_agent_slots, 2, "{case}");
+        assert_eq!(a.agents.free, 0, "{case}");
+        assert_eq!(a.measured["cpu"], 8 * U, "{case}");
+        conflict_membership_plan(&mut m, &p);
+    }
+}
