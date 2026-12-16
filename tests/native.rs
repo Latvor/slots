@@ -2319,3 +2319,230 @@ fn coverage_rows_require_exact_counts() {
     }
     assert!(accepted.is_empty(), "observed accepted {accepted:?}");
 }
+
+// A stable count cannot distinguish an update or a key replacement. Model
+// the interval after the row change, with and without a new coverage version.
+#[test]
+fn direct_same_count_demand_replacement_is_fenced_by_coverage() {
+    let b = binding();
+    let alpha = "d:/work/alpha";
+    for advance in [false, true] {
+        let gamma = "d:/work/gamma";
+        // The last two replacements keep wanted() at two. Only the
+        // unselected quantity or the identity changes in the staged row.
+        for (instance, could_use, waiting, wanted) in [
+            (alpha, 5, true, 5),
+            (gamma, 5, true, 5),
+            (alpha, 6, false, 2),
+            (gamma, 5, false, 2),
+        ] {
+            for republished in [false, true] {
+                let mut store = CoverageStore::new(advance);
+                let prior = store.receipt.clone();
+                let stale = store.read_plan();
+                let original = produce(&b, &store.input).unwrap();
+                assert_eq!(original.demand[alpha].wanted(), 2);
+                assert_eq!(stale.receipt.stage, original.canonical());
+
+                store.seq += 1;
+                let row = store
+                    .input
+                    .rows
+                    .iter_mut()
+                    .find(|r| r.key == demand_key(alpha))
+                    .unwrap();
+                *row = demand_row(AT - 10.0, instance, 2, could_use, waiting);
+                row.version = store.seq;
+                let changed = produce(&b, &store.input).unwrap();
+                assert_eq!(changed.demand.len(), original.demand.len());
+                assert_eq!(changed.demand.contains_key(alpha), instance == alpha);
+                assert_eq!(changed.demand[instance].wanted(), wanted);
+                let replacement = store.read_plan();
+                assert_eq!(replacement.guards, stale.guards);
+                assert_eq!(replacement.receipt.stage, changed.canonical());
+                assert_ne!(replacement.receipt.digest, stale.receipt.digest);
+
+                let (winner, other) = if republished {
+                    let mut during = store.input.clone();
+                    let index = store
+                        .input
+                        .before
+                        .iter()
+                        .position(|r| r.namespace == DEMAND)
+                        .unwrap();
+                    store.republish(index);
+                    during.after = store.input.after.clone();
+                    assert_eq!(
+                        bind_err(&during),
+                        BindError::Stage(StageError::CoverageMoved(Source::Demand))
+                    );
+                    let seq = store.seq;
+                    for p in [&stale, &replacement] {
+                        assert_eq!(store.commit(p), None);
+                        assert_eq!(store.seq, seq);
+                        assert_eq!(store.receipt, prior);
+                    }
+                    let fresh = store.read_plan();
+                    assert_ne!(fresh.guards, stale.guards);
+                    let current = produce(&b, &store.input).unwrap();
+                    assert_eq!(current.demand, changed.demand);
+                    assert_eq!(fresh.receipt.stage, current.canonical());
+                    (fresh, stale)
+                } else {
+                    // Without republication the old plan can still win.
+                    (stale, replacement)
+                };
+                let version = store.commit(&winner).unwrap();
+                let record = store.receipt.clone().unwrap();
+                assert_eq!(
+                    confirm(&winner, &[version], std::slice::from_ref(&record)).unwrap(),
+                    winner.receipt
+                );
+                assert_eq!(
+                    confirm(&other, &[version], &[record]).unwrap_err(),
+                    PublishError::ReadbackMismatch(RECEIPT_KEY.into())
+                );
+                assert_eq!(store.commit(&other), None);
+                assert_eq!(store.seq, version);
+            }
+        }
+    }
+}
+
+// Coverage counts the whole demand prefix. The receipt retains identities
+// only within the horizon, so two different expired rows can give the same put.
+#[test]
+fn demand_receipt_distinguishes_replaced_keys_only_inside_the_horizon() {
+    let b = binding();
+    let edge = AT - stage::DEMAND_HORIZON_S;
+    for advance in [false, true] {
+        let mut store = CoverageStore::new(advance);
+        let replace = |store: &mut CoverageStore, instance: &str, at: f64| {
+            store.seq += 1;
+            let mut row = demand_row(at, instance, 2, 5, false);
+            row.version = store.seq;
+            *store
+                .input
+                .rows
+                .iter_mut()
+                .find(|r| r.namespace == DEMAND)
+                .unwrap() = row;
+            assert_eq!(bind(&b, &store.input).unwrap().demand.len(), 2);
+            store.read_plan()
+        };
+
+        let left = replace(&mut store, "left", edge);
+        let right = replace(&mut store, "right", edge);
+        assert_eq!(left.guards, right.guards);
+        assert_ne!(left.receipt.digest, right.receipt.digest);
+        let retained = produce(&b, &store.input).unwrap();
+        assert_eq!(retained.demand["right"].wanted(), 2);
+        assert_eq!(retained.demand.len(), 2);
+
+        let expired = replace(&mut store, "right", edge - 1.0);
+        let other = replace(&mut store, "left", edge - 1.0);
+        let filtered = produce(&b, &store.input).unwrap();
+        assert_eq!(filtered.demand.len(), 1);
+        assert_eq!(filtered.dropped, retained.dropped + 1);
+        assert_eq!(expired.guards, other.guards);
+        assert_eq!(expired.puts, other.puts);
+
+        let version = store.commit(&expired).unwrap();
+        let row = store.receipt.unwrap();
+        assert_eq!(
+            confirm(&other, &[version], std::slice::from_ref(&row)).unwrap(),
+            other.receipt
+        );
+        assert_eq!(
+            confirm(&right, &[version], &[row]).unwrap_err(),
+            PublishError::ReadbackMismatch(RECEIPT_KEY.into())
+        );
+    }
+}
+
+// The direct publisher guards the demand coverage record. Model an owner
+// replacing one row after planning, with and without republishing coverage.
+#[test]
+fn direct_same_count_demand_replacement_depends_on_coverage_version() {
+    let b = binding();
+    let instance = "d:/work/alpha";
+    for advance in [false, true] {
+        for republished in [false, true] {
+            let mut store = CoverageStore::new(advance);
+            let stale = store.read_plan();
+            let prior = store.receipt.clone();
+            assert_eq!(
+                produce(&b, &store.input).unwrap().demand[instance].wanted(),
+                2
+            );
+            store.seq += 1;
+            let row = store
+                .input
+                .rows
+                .iter_mut()
+                .find(|r| r.namespace == DEMAND && r.key == demand_key(instance))
+                .unwrap();
+            *row = demand_row(AT - 10.0, instance, 2, 5, true);
+            row.version = store.seq;
+            if republished {
+                let index = store
+                    .input
+                    .before
+                    .iter()
+                    .position(|r| {
+                        r.namespace == DEMAND && r.key == Binding::coverage_key(Source::Demand)
+                    })
+                    .unwrap();
+                store.republish(index);
+            }
+            let stage = produce(&b, &store.input).unwrap();
+            assert_eq!(stage.demand[instance].wanted(), 5);
+            let fresh = store.read_plan();
+            assert_eq!(fresh.transition, stale.transition);
+            assert_ne!(fresh.receipt.digest, stale.receipt.digest);
+            assert_eq!(fresh.receipt.caller_digest, stale.receipt.caller_digest);
+            let mut expected = stale.guards.clone();
+            if republished {
+                expected
+                    .iter_mut()
+                    .find(|g| {
+                        g.namespace == DEMAND && g.key == Binding::coverage_key(Source::Demand)
+                    })
+                    .unwrap()
+                    .expected = Expected::Version(store.seq);
+            }
+            assert_eq!(fresh.guards, expected);
+            let seq = store.seq;
+            let (winner, other) = if republished {
+                assert_eq!(store.commit(&stale), None);
+                assert_eq!(store.receipt, prior);
+                assert_eq!(store.seq, seq);
+                (&fresh, &stale)
+            } else {
+                (&stale, &fresh)
+            };
+            let version = store.commit(winner).unwrap();
+            assert_eq!(version, seq + 1);
+            assert_eq!(store.commit(other), None);
+            let read = store.receipt.as_ref().unwrap();
+            assert_eq!(
+                confirm(winner, &[version], std::slice::from_ref(read)).unwrap(),
+                winner.receipt
+            );
+            assert_eq!(
+                confirm(other, &[version], std::slice::from_ref(read)).unwrap_err(),
+                PublishError::ReadbackMismatch(RECEIPT_KEY.into())
+            );
+            if !republished {
+                let snapshot = caller_snapshot(&b, &store.caller).unwrap();
+                assert_eq!(
+                    plan(&b, &stage, &snapshot, Some(read)).unwrap_err(),
+                    PublishError::StaleOrRepeated {
+                        resident: AT,
+                        at: AT
+                    }
+                );
+            }
+        }
+    }
+}
