@@ -675,6 +675,105 @@ fn requester_crash_after_release_and_host_restart_between_commit_and_confirm() {
     assert_eq!(m.bus.commit(&p.guards, &p.puts), Err("guard conflict"));
 }
 
+/// Equal accounting is not receipt continuity. Only a surviving matching
+/// receipt lets a restarted host write nothing; once the receipt is lost the
+/// same accounting publishes a new `Initial` receipt under an `Absent` guard
+/// that keeps the accounting and custody times but cannot restore the
+/// replaced receipt version or the phase changes that receipt recorded.
+#[test]
+fn restart_after_receipt_loss_republishes_initial_without_its_history() {
+    let mut m = Model::new(1);
+    m.dispatch(BUILD, Some(AGENT_A), &build_uses());
+    m.grant(BUILD, 1, 11);
+    m.hand_off(BUILD, 1_796_160_005);
+    m.publish(AT);
+    assert_eq!(m.release(BUILD, 1_796_160_010, None), Outcome::Released);
+    let (t, original) = m.publish(AT + 10.0);
+    assert!(matches!(t, GrantTransition::Advance { .. }));
+    let resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    let history = vec![Change {
+        job: BUILD,
+        from: Some((Phase::HandedOff, Some(1))),
+        to: Some((Phase::Released, Some(1))),
+    }];
+    assert_eq!(original.changes, history);
+    assert!(original.previous.is_some());
+
+    // While the matching receipt survives, a restarted host writes nothing.
+    let seq = m.bus.seq;
+    let (t, r) = m.publish(AT + 20.0);
+    assert_eq!(
+        t,
+        GrantTransition::Current {
+            version: resident.version
+        }
+    );
+    assert_eq!(r, original);
+    assert_eq!(m.bus.seq, seq);
+
+    // The receipt is lost; every scheduler row stays as it was.
+    let key = (RECEIPTS.to_string(), GRANTS_RECEIPT_KEY.to_string());
+    assert!(m.bus.kv.remove(&key).is_some(), "the receipt is lost");
+    let snap = m.snapshot(AT + 30.0);
+    assert_eq!(snap.accounting, original.accounting, "accounting is equal");
+    let lost = plan(&binding(), &snap, None).unwrap();
+    assert_eq!(lost.transition, GrantTransition::Initial);
+    assert!(!lost.is_current(), "a lost receipt cannot be current");
+    assert!(lost.transaction(None).is_some());
+    assert_eq!(
+        lost.guards[0],
+        Guard {
+            namespace: RECEIPTS.into(),
+            key: GRANTS_RECEIPT_KEY.into(),
+            expected: Expected::Absent,
+        }
+    );
+    assert!(lost.puts[0].value.len() <= MAX_RECEIPT_BYTES);
+
+    let (t, replacement) = m.publish(AT + 30.0);
+    assert_eq!(t, GrantTransition::Initial);
+    assert_eq!(replacement, lost.receipt);
+    // Accounting and custody times survive the replacement ...
+    assert_eq!(replacement.accounting, original.accounting);
+    assert_eq!(replacement.digest, original.digest);
+    let job = replacement.accounting.job(BUILD).unwrap();
+    assert_eq!(job.handoff.as_ref().unwrap().at_s, 1_796_160_005);
+    assert_eq!(job.release.as_ref().unwrap().at_s, 1_796_160_010);
+    // ... but the predecessor and its recorded phase changes do not.
+    assert_eq!(replacement.previous, None);
+    assert_eq!(
+        replacement.changes,
+        vec![Change {
+            job: BUILD,
+            from: None,
+            to: Some((Phase::Released, Some(1))),
+        }]
+    );
+    assert_ne!(replacement.changes, history);
+    let landed = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    assert!(landed.version > resident.version);
+    assert_ne!(landed.value, resident.value);
+    // A host still holding the lost receipt cannot confirm it as current.
+    let remembered = plan(&binding(), &snap, Some(&resident)).unwrap();
+    assert!(remembered.is_current());
+    assert_eq!(
+        confirm(&remembered, &[], std::slice::from_ref(&landed)).unwrap_err(),
+        GrantError::ReadbackMismatch(GRANTS_RECEIPT_KEY.into())
+    );
+
+    // Later replays are current against the replacement and write nothing.
+    let seq = m.bus.seq;
+    let (t, r) = m.publish(AT + 40.0);
+    assert_eq!(
+        t,
+        GrantTransition::Current {
+            version: landed.version
+        }
+    );
+    assert_eq!(r, replacement);
+    assert_eq!(m.bus.seq, seq);
+}
+
 #[test]
 fn regrant_charges_original_again_and_releases_once_per_generation() {
     let mut m = Model::new(1);

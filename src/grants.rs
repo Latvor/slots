@@ -44,7 +44,16 @@
 //! with the per-job phase changes since the resident receipt. Replaying an
 //! unchanged snapshot — after a requester crash, a repeated release or a host
 //! restart between commit and confirmation — plans [`GrantTransition::Current`]
-//! and writes nothing.
+//! and writes nothing, but only while a valid receipt of the binding's owner
+//! whose digest matches the accounting still survives at the receipt key.
+//! Without a resident receipt the same snapshot plans
+//! [`GrantTransition::Initial`] under an absent guard and publishes a new
+//! receipt, refused with [`GrantError::ReceiptTooLarge`] when its canonical
+//! bytes exceed [`MAX_RECEIPT_BYTES`]. That receipt carries the same
+//! accounting, custody handoff and release times included, but names no
+//! predecessor and counts every job's phase change from nothing: equal
+//! accounting cannot reconstruct the replaced receipt's version or the phase
+//! changes it recorded.
 
 use crate::json::{self, Value, Writer};
 use crate::native::{self, CommitFault, Expected, Guard, LeaseGuard, Put, Record};
@@ -1799,12 +1808,15 @@ pub fn changes(from: Option<&Accounting>, to: &Accounting) -> Vec<Change> {
 /// How a plan treats the slot receipt.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GrantTransition {
-    /// No receipt was resident; the receipt namespace must hold none.
+    /// No receipt was resident; the receipt namespace must hold none. The new
+    /// receipt names no predecessor, even when its accounting equals that of a
+    /// receipt that was lost.
     Initial,
     /// The owner's receipt at `version` for clock `from` is replaced.
     Advance { from: f64, version: u64 },
     /// The resident receipt at `version` already records this accounting;
-    /// nothing is written.
+    /// nothing is written. Equal accounting alone is not enough: the receipt
+    /// itself must still be resident.
     Current { version: u64 },
 }
 
@@ -1838,6 +1850,13 @@ impl GrantPlan {
 /// same snapshot and prior always yield identical bytes, and an accounting
 /// identical to the resident one plans [`GrantTransition::Current`] whatever
 /// the clock.
+///
+/// Only a surviving resident receipt can make a plan current. With `prior`
+/// `None` an identical accounting plans [`GrantTransition::Initial`] guarded
+/// [`Expected::Absent`]: the new receipt has no `previous` version, its
+/// `changes` start every job from nothing, and the plan is refused with
+/// [`GrantError::ReceiptTooLarge`] when the receipt's canonical bytes exceed
+/// [`MAX_RECEIPT_BYTES`].
 pub fn plan(
     binding: &GrantBinding,
     snapshot: &GrantSnapshot,

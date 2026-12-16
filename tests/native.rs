@@ -913,6 +913,76 @@ fn confirmation_requires_the_exact_committed_readback() {
     ));
 }
 
+// Rotation holds naming no subject, the literal "?" and "" keep their exact
+// identities through native acquisition, publication planning, receipt parsing
+// and confirmed readback. An omitted subject equals a null one and row order
+// is immaterial, while swapping the times of the missing and "?" subjects
+// changes the receipt bytes and refuses cross-confirmation.
+#[test]
+fn native_hold_identity_survives_receipt_readback() {
+    let b = binding();
+    let c = caller_snapshot(&b, &caller()).unwrap();
+    let make = |swap: bool, omit: bool, reverse: bool| {
+        let mut a = acquisition();
+        a.rows.retain(|row| row.namespace != ROTATION);
+        let mut subjects = [None, Some("?"), Some("")];
+        if swap {
+            subjects.swap(0, 1);
+        }
+        for (i, subject) in subjects.into_iter().enumerate() {
+            let mut row = rotation_row(
+                AT - 300.0 + 100.0 * i as f64,
+                100 * (i as u64 + 1),
+                "rotation-held",
+                subject,
+            );
+            if omit && subject.is_none() {
+                let text = String::from_utf8(row.value).unwrap();
+                assert!(text.contains("\"pillar\":null,"));
+                row.value = text.replace("\"pillar\":null,", "").into_bytes();
+            }
+            a.rows.push(row);
+        }
+        if reverse {
+            a.rows.reverse();
+        }
+        let snap = produce(&b, &a).unwrap();
+        assert_eq!(
+            snap.rotation
+                .iter()
+                .map(|e| e.subject.as_deref())
+                .collect::<Vec<_>>(),
+            subjects
+        );
+        let p = plan(&b, &snap, &c, None).unwrap();
+        let row = committed(&p, 500);
+        let parsed = Receipt::parse(&row.value).unwrap();
+        assert_eq!(parsed, confirm(&p, &[500], &[row]).unwrap());
+        assert_eq!(parsed.stage, snap.canonical());
+        (snap, p)
+    };
+    let (s, p) = make(false, false, false);
+    let (t, q) = make(true, false, false);
+
+    assert_ne!(s.digest(), t.digest());
+    assert_ne!(p.receipt.stage, q.receipt.stage);
+    assert_eq!(p.puts, make(false, false, true).1.puts);
+    assert_eq!(p.puts, make(false, true, false).1.puts);
+    assert!(matches!(
+        confirm(&p, &[500], &[committed(&q, 500)]),
+        Err(PublishError::ReadbackMismatch(_))
+    ));
+    for (receipt, first, second) in [(&p.receipt, "null", "\"?\""), (&q.receipt, "\"?\"", "null")] {
+        for (age, value) in [(300, first), (200, second), (100, "\"\"")] {
+            let expected = format!(
+                r#"{{"at":{},"kind":"rotation-held","subject":{value}}}"#,
+                AT - age as f64
+            );
+            assert!(receipt.stage.contains(&expected));
+        }
+    }
+}
+
 const AT_US: u64 = 1_796_160_000_000_000;
 
 fn clock(us: u64) -> Clock {

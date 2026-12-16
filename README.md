@@ -91,8 +91,15 @@ and the committed versions of every capacity, ticket, launch and custody row acc
 carrying the canonical accounting, its digest and each job's phase change since the
 replaced receipt, which records when a handoff and a release took effect. Replaying an
 unchanged snapshot, as after a requester crash, a repeated release or a host restart
-between commit and confirmation, plans `Current` and writes nothing; `grants::confirm`
-accepts only the exact bytes at the committed (or still-resident) version.
+between commit and confirmation, plans `Current` and writes nothing only while a valid
+receipt of the same owner whose digest matches the accounting survives at the receipt
+key. With no resident receipt the same snapshot plans `Initial` under an `Absent` guard
+and publishes a new receipt, refused when its canonical bytes exceed
+`grants::MAX_RECEIPT_BYTES` (4 MiB). The new receipt keeps the accounting, custody
+handoff and release times included, but names no predecessor and records every job's
+phase change from nothing: equal accounting cannot reconstruct the replaced receipt's
+version or the phase changes it recorded. `grants::confirm` accepts only the exact bytes
+at the committed (or still-resident) version.
 
 Run `cargo test -j 4 --offline --locked --all-targets` with the committed
 dependency-free lockfile. Windows MSVC builds need an existing configured MSVC/SDK
@@ -105,9 +112,13 @@ coverage, windows, demand, pools, refusals, canonical parity and rotation hold i
 pinning the canonical text and v1 receipt bytes of a stage whose holds name no subject,
 `""`, `"?"` and repeated names; `tests/native.rs`
 covers native record binding, caller snapshots, stage receipt transitions and every
-fail-closed mismatch; `tests/grants.rs` drives a scheduler model through handoff, release,
+fail-closed mismatch, and carries holds naming no subject, `"?"` and `""` through native
+acquisition, planning, receipt parsing and confirmed readback, refusing cross-confirmation
+once their times swap; `tests/grants.rs` drives a scheduler model through handoff, release,
 re-grant, capacity changes and requester crashes before and after handoff and release, and
-checks the accounting identities, single release per generation and receipt idempotency; `tests/boundary.rs` also refuses file, process, network, clock and
+checks the accounting identities, single release per generation and receipt idempotency,
+and that a lost receipt republishes `Initial` without its predecessor or recorded phase
+changes; `tests/boundary.rs` also refuses file, process, network, clock and
 embedded database use in library sources, retired and barred names in library and test
 sources, and any scheduler name in library sources.
 
