@@ -2044,3 +2044,115 @@ fn demand_receipt_preserves_unselected_counts_and_merges_waiting_flags() {
         );
     }
 }
+
+fn native_demand_counts(
+    running: &str,
+    could_use: &str,
+    max_acting: &str,
+    waiting: bool,
+) -> Acquisition {
+    let flag = if waiting { "true" } else { "false" };
+    let mut acq = native_demand_fields(Some(flag), None, Some(running), Some(could_use));
+    let row = acq
+        .rows
+        .iter_mut()
+        .find(|r| r.key == demand_key("d:/work/alpha"))
+        .unwrap();
+    *row = change(row, "}", &format!(r#","max_acting":{max_acting}}}"#));
+    acq
+}
+
+// Binary64 rounds the first six tokens onto counts they do not spell: 2, 1, 0,
+// 0, 0 and 2^53. The last is an exact integer token beyond 2^53. Every quantity
+// is checked, including the one the waiting state leaves unselected.
+#[test]
+fn native_demand_refuses_tokens_rounded_onto_counts() {
+    for bad in [
+        "2.0000000000000001",
+        "0.99999999999999999",
+        "1e-400",
+        "-1e-400",
+        "1e-99999999999999999999",
+        "9007199254740993.0",
+        "9007199254740993",
+    ] {
+        for waiting in [false, true] {
+            for (running, could_use, max_acting, reason) in [
+                (bad, "2", "2", "demand quantity is not a count"),
+                ("2", bad, "2", "demand quantity is not a count"),
+                ("2", "2", bad, "demand limit is not a count"),
+            ] {
+                let acq = native_demand_counts(running, could_use, max_acting, waiting);
+                assert_eq!(
+                    bind_err(&acq),
+                    BindError::Malformed {
+                        key: demand_key("d:/work/alpha"),
+                        reason
+                    },
+                    "{running} {could_use} {max_acting} waiting={waiting}"
+                );
+            }
+        }
+    }
+}
+
+// Decimal and exponent spellings of an integer in 0..=2^53 bind, stage and
+// publish exactly like its integer token, in every quantity and waiting state.
+#[test]
+fn native_demand_binds_integer_spellings_like_integer_tokens() {
+    let b = binding();
+    let c = caller_snapshot(&b, &caller()).unwrap();
+    let publish = |acq: &Acquisition| plan(&b, &produce(&b, acq).unwrap(), &c, None).unwrap();
+    for (spelling, exact) in [
+        ("2.0", 2_u64),
+        ("20e-1", 2),
+        ("0.2E+1", 2),
+        ("2.000e0", 2),
+        ("0.0", 0),
+        ("-0", 0),
+        ("-0.0", 0),
+        ("0e-400", 0),
+        ("-0E+400", 0),
+        ("9007199254740992.0", 1 << 53),
+        ("9.007199254740992e15", 1 << 53),
+        ("90071992547409920E-1", 1 << 53),
+    ] {
+        let token = exact.to_string();
+        for waiting in [false, true] {
+            let expected = publish(&native_demand_counts(&token, &token, &token, waiting));
+            for field in 0..3 {
+                let mut tokens = [token.as_str(); 3];
+                tokens[field] = spelling;
+                let acq = native_demand_counts(tokens[0], tokens[1], tokens[2], waiting);
+                let input = bind(&b, &acq).unwrap();
+                let row = input
+                    .demand
+                    .iter()
+                    .find(|r| r.instance == "d:/work/alpha")
+                    .unwrap();
+                assert_eq!(
+                    (row.running, row.could_use, row.max_acting),
+                    (exact, exact, Some(exact)),
+                    "{tokens:?} waiting={waiting}"
+                );
+                assert_eq!(
+                    publish(&acq).puts,
+                    expected.puts,
+                    "{tokens:?} waiting={waiting}"
+                );
+            }
+        }
+    }
+
+    // A rounded token outside the demand counts keeps its binary64 projection.
+    let acq = native_demand_counts("2", "2", "2", false);
+    let mut rounded_time = acq.clone();
+    let row = rounded_time
+        .rows
+        .iter_mut()
+        .find(|r| r.key == demand_key("d:/work/alpha"))
+        .unwrap();
+    let at = format!(r#""at":{}"#, AT - 10.0);
+    *row = change(row, &at, &format!("{at}.00000000000000001"));
+    assert_eq!(publish(&rounded_time).puts, publish(&acq).puts);
+}

@@ -288,16 +288,17 @@ fn demand_row(record: &Record) -> Result<DemandRow, BindError> {
             reason: "demand key differs from the instance digest",
         });
     }
+    // Demand counts are the integers their tokens spell, never a rounding.
     let count = |field| {
         value
             .get(field)
-            .count()
+            .exact_count()
             .ok_or_else(|| malformed(record, "demand quantity is not a count"))
     };
     let max_acting = match value.get("max_acting") {
         Value::Null => None,
         v => Some(
-            v.count()
+            v.exact_count()
                 .ok_or_else(|| malformed(record, "demand limit is not a count"))?,
         ),
     };

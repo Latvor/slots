@@ -3,7 +3,9 @@
 //! The reader accepts exactly one RFC 8259 value, refuses duplicate object keys,
 //! unpaired surrogates, trailing bytes and nesting beyond [`MAX_DEPTH`]. Numbers
 //! retain unsigned integer tokens exactly and expose finite floating-point
-//! projections for measurements. The writer emits compact, deterministic text.
+//! projections for measurements. A token that binary64 rounds onto a count it
+//! does not denote keeps its projection but never reads as an exact count. The
+//! writer emits compact, deterministic text.
 
 use std::collections::BTreeMap;
 
@@ -16,6 +18,10 @@ pub(crate) enum Value {
     Bool(bool),
     UInt(u64),
     Num(f64),
+    /// A number token that binary64 rounds onto a count it does not denote,
+    /// such as `2.0000000000000001`, `1e-400` or `9007199254740993.0`. It
+    /// projects exactly like [`Value::Num`] except through [`Value::exact_count`].
+    Rounded(f64),
     Str(String),
     Arr(Vec<Value>),
     Obj(BTreeMap<String, Value>),
@@ -46,7 +52,7 @@ impl Value {
     pub(crate) fn num(&self) -> Option<f64> {
         match self {
             Value::UInt(n) => Some(*n as f64),
-            Value::Num(n) => Some(*n),
+            Value::Num(n) | Value::Rounded(n) => Some(*n),
             _ => None,
         }
     }
@@ -66,13 +72,23 @@ impl Value {
         }
     }
 
-    /// A nonnegative integer exactly representable as `f64`.
+    /// A nonnegative integer exactly representable as `f64`. The projection may
+    /// have rounded the token; [`Value::exact_count`] refuses that.
     pub(crate) fn count(&self) -> Option<u64> {
         if let Some(n) = self.uint() {
             return (n <= 1 << 53).then_some(n);
         }
         let n = self.num()?;
         (n >= 0.0 && n.fract() == 0.0 && n <= 9_007_199_254_740_992.0).then_some(n as u64)
+    }
+
+    /// A count in `0..=2^53` that the token denotes exactly, in any integer,
+    /// decimal or exponent spelling, never one binary64 rounding produced.
+    pub(crate) fn exact_count(&self) -> Option<u64> {
+        match self {
+            Value::Rounded(_) => None,
+            value => value.count(),
+        }
     }
 
     pub(crate) fn obj(&self) -> Option<&BTreeMap<String, Value>> {
@@ -222,7 +238,13 @@ impl Parser<'_> {
         if !n.is_finite() {
             return Err("number is not finite");
         }
-        Ok(Value::Num(if n == 0.0 { 0.0 } else { n }))
+        let n = zero(n);
+        // Binary64 can round a token onto a count it does not denote: `1e-400`
+        // onto 0, `9007199254740993.0` onto 2^53. Only exact counts see the mark.
+        Ok(match Value::Num(n).count() {
+            Some(count) if exact_integer(text) != Some(count) => Value::Rounded(n),
+            _ => Value::Num(n),
+        })
     }
 
     fn hex4(&mut self) -> Result<u32, &'static str> {
@@ -295,6 +317,65 @@ impl Parser<'_> {
             }
         }
     }
+}
+
+/// The integer in `0..=2^53` that a well-formed JSON number token denotes
+/// exactly, read from its decimal digits rather than a binary64 projection.
+/// Work is linear in the token: the exponent's magnitude drives no loop or
+/// allocation, and every exponent and place computation is checked.
+fn exact_integer(token: &str) -> Option<u64> {
+    let unsigned = token.strip_prefix('-');
+    let negative = unsigned.is_some();
+    let unsigned = unsigned.unwrap_or(token);
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, ""));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = || whole.bytes().chain(fraction.bytes());
+    let (mut first, mut last) = (None, 0);
+    for (i, d) in digits().enumerate() {
+        if d != b'0' {
+            if first.is_none() {
+                first = Some(i);
+            }
+            last = i;
+        }
+    }
+    // Every zero spelling, signed or scaled, is the count zero.
+    let Some(first) = first else {
+        return Some(0);
+    };
+    if negative {
+        return None;
+    }
+    let (minus, magnitude) = match exponent.strip_prefix('-') {
+        Some(magnitude) => (true, magnitude),
+        None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
+    };
+    // Saturation keeps the sign; no token is long enough for the lost
+    // magnitude to bring a nonzero digit back into 0..=2^53.
+    let magnitude = magnitude.bytes().fold(0_i64, |n, d| {
+        n.saturating_mul(10).saturating_add(i64::from(d - b'0'))
+    });
+    let scale = if minus { -magnitude } else { magnitude };
+    // Decimal place of the digit at index `i` of `whole` then `fraction`.
+    let place = |i: usize| -> Option<i64> {
+        i64::try_from(whole.len())
+            .ok()?
+            .checked_sub(1)?
+            .checked_sub(i64::try_from(i).ok()?)?
+            .checked_add(scale)
+    };
+    let (top, low) = (place(first)?, place(last)?);
+    // A nonzero digit below the units place is a fraction, and 10^16 > 2^53.
+    if low < 0 || top > 15 {
+        return None;
+    }
+    let mut n = 0_u64;
+    for d in digits().skip(first).take(last - first + 1) {
+        n = n.checked_mul(10)?.checked_add(u64::from(d - b'0'))?;
+    }
+    let unit = 10_u64.checked_pow(u32::try_from(low).ok()?)?;
+    let n = n.checked_mul(unit)?;
+    (n <= 1 << 53).then_some(n)
 }
 
 pub(crate) fn zero(value: f64) -> f64 {
@@ -445,6 +526,63 @@ mod tests {
         assert_eq!(Value::Num(3.5).count(), None);
         assert_eq!(Value::Num(-1.0).count(), None);
         assert_eq!(Value::Str("3".into()).count(), None);
+    }
+
+    #[test]
+    fn exact_counts_refuse_tokens_rounded_onto_counts() {
+        for (token, exact) in [
+            ("2", 2_u64),
+            ("2.0", 2),
+            ("20e-1", 2),
+            ("0.2E+1", 2),
+            ("100100e-2", 1001),
+            ("0", 0),
+            ("-0", 0),
+            ("-0.0", 0),
+            ("0e-400", 0),
+            ("-0.000E99999999999999999999", 0),
+            ("9007199254740992", 1 << 53),
+            ("9007199254740992.0", 1 << 53),
+            ("9.007199254740992e15", 1 << 53),
+            ("90071992547409920E-1", 1 << 53),
+        ] {
+            let v = parse(token.as_bytes()).unwrap();
+            assert!(!matches!(v, Value::Rounded(_)), "{token}");
+            assert_eq!(
+                (v.count(), v.exact_count()),
+                (Some(exact), Some(exact)),
+                "{token}"
+            );
+        }
+        for (token, rounded) in [
+            ("2.0000000000000001", 2_u64),
+            ("0.99999999999999999", 1),
+            ("1e-400", 0),
+            ("-1e-400", 0),
+            ("1e-99999999999999999999", 0),
+            ("9007199254740993.0", 1 << 53),
+            ("9007199254740992.5", 1 << 53),
+            ("90071992547409925e-1", 1 << 53),
+        ] {
+            let v = parse(token.as_bytes()).unwrap();
+            // Every projection but the exact count is what it was.
+            assert_eq!(v, Value::Rounded(rounded as f64), "{token}");
+            assert_eq!(v.num(), Some(rounded as f64), "{token}");
+            assert_eq!((v.uint(), v.count()), (None, Some(rounded)), "{token}");
+            assert_eq!(v.exact_count(), None, "{token}");
+        }
+        for token in [
+            "2.5",
+            "-2",
+            "1e16",
+            "5e-324",
+            "9007199254740994.0",
+            "9007199254740993",
+        ] {
+            let v = parse(token.as_bytes()).unwrap();
+            assert!(!matches!(v, Value::Rounded(_)), "{token}");
+            assert_eq!((v.count(), v.exact_count()), (None, None), "{token}");
+        }
     }
 
     #[test]
