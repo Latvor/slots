@@ -3182,3 +3182,238 @@ fn cached_weekly_transactions_keep_each_member_guard_and_exact_lease_generation(
         }
     }
 }
+
+// Absent, armed and retired heads advance one cache across revisions beyond
+// binary64 precision, with the members read in reverse order. Retiring the
+// override restores the raw deadline but keeps fencing the exact head version,
+// and the peer's absent head stays absent. Initial and advancing receipts parse
+// back exactly, and each revision's receipt and caller digests differ from
+// every earlier plan. Only an active override refuses its exclusive deadline.
+// Superseded handles and earlier revisions are refused.
+#[test]
+fn absent_armed_and_retired_weekly_heads_keep_exact_versions_across_cache_revisions() {
+    let now = clock(AT_US);
+    let deadline = AT_US + 120;
+    let reset = AT_US + 8_000_000;
+    let (a, mut armed) = weekly_rows("p1", AT_US - 1, reset, deadline);
+    let (mut b, absent) = weekly_rows("p2", AT_US - 1, reset + 1, deadline);
+    b.version = 21;
+    let base = 1_u64 << 53;
+    armed.version = base + 1;
+    let mut retired = change(
+        &armed,
+        r#""state":"armed","terminal_event_id":null"#,
+        r#""state":"retired","terminal_event_id":"event/1""#,
+    );
+    retired.version = base + 3;
+    let key = "input/revision";
+    for prior in [
+        None,
+        Some(committed(&planned(AT - 60.0, None).unwrap(), 500)),
+    ] {
+        let transition = prior
+            .as_ref()
+            .map_or(Transition::Initial, |r| Transition::Advance {
+                from: AT - 60.0,
+                version: r.version,
+            });
+        let cache = PassCache::new(binding(), key).unwrap();
+        let mut history = Vec::new();
+        for (revision, head, active) in [
+            (base - 1, None, false),
+            (base + 2, Some(&armed), true),
+            (base + 5, Some(&retired), false),
+        ] {
+            let pass = cache
+                .get_or_load(revision, now, |binding| {
+                    let mut records = pass_records(revision);
+                    records.stage.pools.truncate(1);
+                    records.weekly = Some(WeeklySnapshot::bind(
+                        binding,
+                        now,
+                        &[weekly_read("p2", &b, None), weekly_read("p1", &a, head)],
+                    )?);
+                    Ok(records)
+                })
+                .unwrap();
+            let weekly = pass.weekly.as_ref().unwrap();
+            let windows = weekly.windows();
+            let version = head.map(|r| r.version);
+            let h = &windows["p1"];
+            assert_eq!((h.override_active, h.head_version), (active, version));
+            assert_eq!(h.raw_reset_us, reset);
+            assert_eq!(
+                h.effective_deadline_us,
+                if active { deadline } else { reset }
+            );
+            let peer = &windows["p2"];
+            assert!(!peer.override_active);
+            assert_eq!(peer.head_version, None);
+            assert_eq!(peer.effective_deadline_us, reset + 1);
+            assert!(weekly.valid_at(clock(deadline - 1)));
+            assert_eq!(weekly.valid_at(clock(deadline)), !active);
+
+            let plan = pass.plan(prior.as_ref(), now).unwrap();
+            assert_eq!(plan.transition, transition);
+            assert_eq!(plan.receipt.previous, prior.as_ref().map(|r| r.version));
+            assert_eq!(Receipt::parse(&plan.puts[0].value).unwrap(), plan.receipt);
+            assert_eq!(
+                pass.plan(prior.as_ref(), clock(deadline - 1)).unwrap(),
+                plan
+            );
+            let edge = pass.plan(prior.as_ref(), clock(deadline));
+            if active {
+                assert_eq!(edge.unwrap_err(), PublishError::CallerClock);
+            } else {
+                assert_eq!(edge.unwrap(), plan);
+            }
+            let stage = &plan.receipt.stage;
+            let raw = version.map_or_else(|| "null".to_owned(), |n| n.to_string());
+            assert!(stage.contains(&format!(r#""head_version":{raw},"#)));
+            assert_eq!(
+                stage.matches(r#""head_version":null,"#).count(),
+                1 + usize::from(head.is_none())
+            );
+            assert_eq!(
+                stage.matches(r#""override_active":true"#).count(),
+                usize::from(active)
+            );
+
+            assert_eq!(plan.guards.len(), 10);
+            let tx = plan.transaction(None);
+            let (guards, _) = tx.split_once(r#"],"lease_guards":"#).unwrap();
+            assert_eq!(guards.matches(r#""expected":"#).count(), 10);
+            for (ns, k, v) in [
+                (STAGE, RECEIPT_KEY, prior.as_ref().map(|r| r.version)),
+                (STAGE, key, Some(revision)),
+                (QUOTA, a.key.as_str(), Some(a.version)),
+                (QUOTA, armed.key.as_str(), version),
+                (QUOTA, b.key.as_str(), Some(b.version)),
+                (QUOTA, absent.key.as_str(), None),
+            ] {
+                assert!(plan.guards.contains(&Guard {
+                    namespace: ns.into(),
+                    key: k.into(),
+                    expected: v.map_or(Expected::Absent, Expected::Version),
+                }));
+                let target = format!(
+                    r#"{{"namespace":"{ns}","key":[{}],"expected":"#,
+                    key_bytes(k)
+                );
+                let wire = v.map_or_else(
+                    || r#""Absent""#.to_owned(),
+                    |n| format!(r#"{{"Version":{n}}}"#),
+                );
+                assert_eq!(guards.matches(&target).count(), 1);
+                assert_eq!(tx.matches(&format!("{target}{wire}}}")).count(), 1);
+            }
+
+            history.push((revision, pass, plan));
+            let (_, pass, plan) = history.last().unwrap();
+            for (old, handle, queued) in &history[..history.len() - 1] {
+                assert_eq!(
+                    handle.plan(prior.as_ref(), now).unwrap_err(),
+                    PublishError::PassReplaced
+                );
+                assert_eq!(
+                    cache
+                        .get_or_load(*old, now, |_| unreachable!())
+                        .unwrap_err(),
+                    BindError::CallerMoved
+                );
+                assert_ne!(queued.receipt.digest, plan.receipt.digest);
+                assert_ne!(queued.receipt.caller_digest, plan.receipt.caller_digest);
+            }
+            // Refusing an earlier revision leaves the current pass in place.
+            assert_eq!(pass.plan(prior.as_ref(), now).unwrap(), *plan);
+        }
+    }
+}
+
+// A retired head still fences its own member. Restarting either counter
+// cannot cancel another member's live deadline or extend the cached pass,
+// whose plan equals the direct plan with the peer's override active or absent.
+#[test]
+fn retired_weekly_counter_restarts_preserve_another_members_deadline() {
+    let b = binding();
+    let now = clock(AT_US);
+    let (obs, head) = weekly_rows("p1", AT_US, AT_US + 8_000_000, AT_US + 60);
+    let bound = change(&head, r#""bound_obs_seq":1"#, r#""bound_obs_seq":5"#);
+    let retired = change(
+        &bound,
+        r#""state":"armed","terminal_event_id":null"#,
+        r#""state":"retired","terminal_event_id":"event/1""#,
+    );
+    let deadline = AT_US + 120;
+    let reset = AT_US + 9_000_000;
+    let (mut other, mut active) = weekly_rows("p2", AT_US, reset, deadline);
+    other.version = 21;
+    active.version = 22;
+
+    for present in [true, false] {
+        let cache = PassCache::new(b.clone(), "inputs").unwrap();
+        for (revision, seq, generation) in [(501, 7, 17), (502, 0, 17), (503, 7, 3)] {
+            let mut current = change(&obs, r#""obs_seq":2"#, &format!(r#""obs_seq":{seq}"#));
+            current = change(
+                &current,
+                r#""reset_generation":17"#,
+                &format!(r#""reset_generation":{generation}"#),
+            );
+            current.version = revision - 100;
+            let weekly = WeeklySnapshot::bind(
+                &b,
+                now,
+                &[
+                    weekly_read("p1", &current, Some(&retired)),
+                    weekly_read("p2", &other, present.then_some(&active)),
+                ],
+            )
+            .unwrap();
+            let windows = weekly.windows();
+            assert!(!windows["p1"].override_active);
+            assert_eq!(windows["p1"].head_version, Some(retired.version));
+            assert_eq!(windows["p1"].observation_sequence, seq);
+            assert_eq!(windows["p1"].generation, generation);
+            assert_eq!(windows["p1"].effective_deadline_us, AT_US + 8_000_000);
+            assert_eq!(windows["p2"].override_active, present);
+            assert_eq!(
+                windows["p2"].effective_deadline_us,
+                if present { deadline } else { reset }
+            );
+
+            let mut r = pass_records(revision);
+            r.stage.pools.truncate(1);
+            let stage = produce(&b, &r.stage).unwrap();
+            let caller = caller_snapshot(&b, &r.caller).unwrap();
+            let mut direct = plan_with_deadlines(&b, &stage, &caller, None, &weekly, now).unwrap();
+            for row in [&current, &retired, &other, &active] {
+                let absent = row.key == active.key && !present;
+                assert!(direct.guards.contains(&Guard {
+                    namespace: QUOTA.into(),
+                    key: row.key.clone(),
+                    expected: if absent {
+                        Expected::Absent
+                    } else {
+                        Expected::Version(row.version)
+                    }
+                }));
+            }
+            r.weekly = Some(weekly);
+            let pass = cache.get_or_load(revision, now, |_| Ok(r)).unwrap();
+            direct.guards.push(Guard {
+                namespace: STAGE.into(),
+                key: "inputs".into(),
+                expected: Expected::Version(revision),
+            });
+            assert_eq!(pass.plan(None, clock(deadline - 1)).unwrap(), direct);
+            assert_eq!(
+                pass.plan(None, clock(deadline)),
+                if present {
+                    Err(PublishError::CallerClock)
+                } else {
+                    Ok(direct)
+                }
+            );
+        }
+    }
+}
