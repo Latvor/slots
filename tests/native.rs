@@ -3988,3 +3988,164 @@ fn weekly_receipt_readback_binds_the_lower_clock_bound_under_identical_guards() 
         );
     }
 }
+
+// Observation age is inclusive at 300 seconds. A pass acquired before or at
+// that limit, at a point or straddling clock, expires one microsecond later in
+// either read order while the peer's override is still armed. Fresh binds of
+// the stale member refuse with its key until a corrected retry at the same
+// revision, which plans only until the peer's deadline.
+#[test]
+fn earliest_weekly_observation_expires_cached_passes_until_a_corrected_retry() {
+    let b = binding();
+    let now = clock(AT_US);
+    let last = AT_US + 40;
+    let deadline = AT_US + 120;
+    let reset = AT_US + 8_000_000;
+    let limits = [clock(last), Clock::new(last - 1, last).unwrap()];
+    // The first advances only the upper endpoint of the point limit.
+    let stale = [Clock::new(last, last + 1).unwrap(), clock(last + 1)];
+    for (aging, peer) in [("p1", "p2"), ("p2", "p1")] {
+        let old = weekly_rows(aging, last - 300_000_000, reset, reset).0;
+        let mut fresh = weekly_rows(aging, AT_US, reset, reset).0;
+        fresh.version = 13;
+        let (mut other, mut head) = weekly_rows(peer, AT_US, reset, deadline);
+        other.version = 21;
+        head.version = 22;
+        let unavailable = BindError::Malformed {
+            key: old.key.clone(),
+            reason: "weekly observation unavailable at this clock",
+        };
+        for reverse in [false, true] {
+            let load = |revision, time: Clock, row: &Record| {
+                let mut reads = [
+                    weekly_read(aging, row, None),
+                    weekly_read(peer, &other, Some(&head)),
+                ];
+                if reverse {
+                    reads.reverse();
+                }
+                let mut r = pass_records(revision);
+                r.clock = time;
+                r.stage = acquisition_at(time.stage_seconds());
+                r.stage.pools.truncate(1);
+                r.caller = caller_at(time.stage_seconds());
+                r.weekly = Some(WeeklySnapshot::bind(&b, time, &reads)?);
+                Ok(r)
+            };
+            let early = PassCache::new(b.clone(), "inputs").unwrap();
+            let before = early
+                .get_or_load(500, now, |_| load(500, now, &old))
+                .unwrap();
+            let expected = before.plan(None, now).unwrap();
+            let mut passes = Vec::new();
+            for edge in limits {
+                let hit = early.get_or_load(500, edge, |_| unreachable!()).unwrap();
+                assert!(std::sync::Arc::ptr_eq(&before, &hit));
+                assert_eq!(hit.plan(None, edge).unwrap(), expected);
+                let cache = PassCache::new(b.clone(), "inputs").unwrap();
+                let pass = cache
+                    .get_or_load(500, edge, |_| load(500, edge, &old))
+                    .unwrap();
+                assert!(pass.weekly.as_ref().unwrap().valid_at(edge));
+                pass.plan(None, edge).unwrap();
+                passes.push((cache, pass));
+            }
+            passes.push((early, before));
+            for (cache, pass) in &passes {
+                let w = pass.weekly.as_ref().unwrap();
+                assert_eq!(w.windows()[aging].valid_until_us, last + 1);
+                assert_eq!(w.windows()[aging].effective_deadline_us, reset);
+                assert!(w.windows()[peer].override_active);
+                assert_eq!(w.windows()[peer].valid_until_us, deadline);
+                for t in stale {
+                    assert!(!w.valid_at(t));
+                    assert_eq!(pass.plan(None, t), Err(PublishError::CallerClock));
+                    assert_eq!(
+                        cache.get_or_load(500, t, |_| unreachable!()).unwrap_err(),
+                        BindError::InvalidClock
+                    );
+                }
+                for t in stale {
+                    let failed = cache.get_or_load(501, t, |_| load(501, t, &old));
+                    assert_eq!(failed.unwrap_err(), unavailable);
+                }
+                let retry = cache
+                    .get_or_load(501, stale[0], |_| load(501, stale[0], &fresh))
+                    .unwrap();
+                let plan = retry.plan(None, clock(deadline - 1)).unwrap();
+                for row in [&fresh, &other, &head] {
+                    assert!(plan.guards.contains(&Guard {
+                        namespace: QUOTA.into(),
+                        key: row.key.clone(),
+                        expected: Expected::Version(row.version)
+                    }));
+                }
+                assert_eq!(
+                    retry.plan(None, clock(deadline)),
+                    Err(PublishError::CallerClock)
+                );
+            }
+        }
+    }
+}
+
+// Swapping the member ages keeps the earliest expiry and every source guard.
+// The receipt still binds each member to its own freshness limit, so each plan
+// confirms its own readback and refuses the other's.
+#[test]
+fn weekly_readback_distinguishes_which_member_expires_first() {
+    let b = binding();
+    let now = clock(AT_US);
+    let edge = Clock::new(AT_US, AT_US + 1).unwrap();
+    let oldest = AT_US - 300_000_000;
+    let reset = AT_US + 500;
+    let deadline = AT_US + 120;
+    let head = weekly_rows("p1", oldest - 1, reset, deadline).1;
+    let make = |first: u64, second: u64| {
+        let a = weekly_rows("p1", oldest + first, reset, deadline).0;
+        let z = weekly_rows("p2", oldest + second, reset, deadline).0;
+        let reads = [
+            weekly_read("p1", &a, Some(&head)),
+            weekly_read("p2", &z, None),
+        ];
+        let cache = PassCache::new(b.clone(), "inputs").unwrap();
+        let pass = cache
+            .get_or_load(501, now, |binding| {
+                let mut r = pass_records(501);
+                r.stage.pools.truncate(1);
+                r.weekly = Some(WeeklySnapshot::bind(binding, now, &reads)?);
+                Ok(r)
+            })
+            .unwrap();
+        let plan = pass.plan(None, now).unwrap();
+        for (end, offset) in [(deadline, first), (reset, second)] {
+            let until = AT_US + offset + 1;
+            let evidence = format!(r#""effective_deadline_us":{end},"valid_until_us":{until},"#);
+            assert!(plan.receipt.stage.contains(&evidence));
+        }
+        assert_eq!(pass.plan(None, edge), Err(PublishError::CallerClock));
+        let expired = if first == 0 { &a } else { &z };
+        assert_eq!(
+            WeeklySnapshot::bind(&b, edge, &reads).unwrap_err(),
+            BindError::Malformed {
+                key: expired.key.clone(),
+                reason: "weekly observation unavailable at this clock",
+            }
+        );
+        assert_eq!(
+            confirm(&plan, &[502], &[committed(&plan, 502)]).unwrap(),
+            plan.receipt
+        );
+        plan
+    };
+    let (left, right) = (make(0, 1), make(1, 0));
+    assert_eq!(left.guards, right.guards);
+    assert_ne!(left.receipt.digest, right.receipt.digest);
+    assert_ne!(left.receipt.caller_digest, right.receipt.caller_digest);
+    for (own, other) in [(&left, &right), (&right, &left)] {
+        assert_eq!(
+            confirm(own, &[502], &[committed(other, 502)]),
+            Err(PublishError::ReadbackMismatch(RECEIPT_KEY.into()))
+        );
+    }
+}
