@@ -359,6 +359,7 @@ pub struct QuotaCounts {
     pub closed: u64,
 }
 
+/// Rotation holds counted together: how many, and the earliest and latest time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hold {
     pub n: u64,
@@ -373,8 +374,24 @@ pub struct RotationCounts {
     pub refused_or_failed: u64,
     pub committed: u64,
     pub safety_net: u64,
-    /// Holds across the whole rotation window, by subject.
+    /// Holds across the whole rotation window, by subject. A hold whose event
+    /// names no subject counts under `"?"`, the same key as a hold naming `"?"`
+    /// itself; [`Snapshot::hold_identities`] keeps the two apart.
     pub holds: BTreeMap<String, Hold>,
+}
+
+/// Retained rotation holds by exact identity.
+///
+/// A hold whose event names no subject is unattributed. Every other hold is
+/// keyed by the exact subject string its event carried, including `""` and
+/// `"?"`. No subject string is reserved, so an unattributed hold never shares
+/// an entry with a named one.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HoldIdentities {
+    /// Holds whose event named no subject.
+    pub unattributed: Option<Hold>,
+    /// Holds by the exact subject each event named.
+    pub named: BTreeMap<String, Hold>,
 }
 
 /// One canonical, order-independent stage for a pass clock.
@@ -593,6 +610,9 @@ pub fn produce(input: &Input) -> Result<Snapshot, StageError> {
     let mut rotation_counts = RotationCounts::default();
     for e in &rotation {
         if e.kind == RotationKind::RotationHeld {
+            // The summary keys an absent subject as "?"; the canonical text and
+            // every receipt carry this key. `Snapshot::hold_identities` keeps
+            // absent and named subjects apart.
             let subject = e.subject.clone().unwrap_or_else(|| "?".into());
             let hold = rotation_counts.holds.entry(subject).or_insert(Hold {
                 n: 0,
@@ -645,6 +665,34 @@ impl Snapshot {
         } else {
             Err(Refusal(self.gaps.clone()))
         }
+    }
+
+    /// Rotation holds across the whole retained rotation window, with
+    /// unattributed holds kept apart from each exact subject name.
+    ///
+    /// The view is read from the retained rotation rows each time it is asked
+    /// for. It is not part of [`Snapshot::canonical`], [`Snapshot::digest`] or
+    /// any receipt, and it leaves the [`RotationCounts::holds`] summary as it is.
+    pub fn hold_identities(&self) -> HoldIdentities {
+        let mut identities = HoldIdentities::default();
+        for e in &self.rotation {
+            if e.kind != RotationKind::RotationHeld {
+                continue;
+            }
+            let start = Hold {
+                n: 0,
+                first: e.at,
+                last: e.at,
+            };
+            let hold = match &e.subject {
+                None => identities.unattributed.get_or_insert(start),
+                Some(name) => identities.named.entry(name.clone()).or_insert(start),
+            };
+            hold.n += 1;
+            hold.first = hold.first.min(e.at);
+            hold.last = hold.last.max(e.at);
+        }
+        identities
     }
 
     /// Deterministic JSON text of the stage. Equal `Snapshot` values render

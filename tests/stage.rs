@@ -2,6 +2,7 @@
 // memory; no store, bus, file, process or clock is read.
 use slots_allocator::stage::*;
 use slots_allocator::{Allocation, Allocator, Credits, native};
+use std::collections::BTreeMap;
 
 const AT: f64 = 1_796_160_000.0;
 
@@ -780,4 +781,224 @@ fn operator_facing_text_avoids_retired_nouns() {
             "retired noun in {text}"
         );
     }
+}
+
+fn hold(n: u64, first_age: f64, last_age: f64) -> Hold {
+    Hold {
+        n,
+        first: AT - first_age,
+        last: AT - last_age,
+    }
+}
+
+// Rotation holds whose subject is absent, empty, the literal "?" or a repeated
+// name, spread over the whole rotation window from its inclusive edge. Each of
+// those identities also appears on a retained row that is not a hold and on a
+// hold outside the window (expired, or ahead of the pass clock), so counting
+// either row changes some count or time.
+const HOLD_IDENTITIES: [Option<&str>; 4] = [None, Some(""), Some("?"), Some("h3")];
+
+fn hold_identity_input() -> Input {
+    let expired = ROTATION_HORIZON_S + 1.0;
+    let mut input = complete_input();
+    input.rotation = vec![
+        r(ROTATION_HORIZON_S, RotationKind::RotationHeld, None),
+        r(900.0, RotationKind::RotationHeld, None),
+        r(6000.0, RotationKind::RotationHeld, Some("?")),
+        r(900.0, RotationKind::RotationHeld, Some("?")),
+        r(2500.0, RotationKind::RotationHeld, Some("")),
+        r(1500.0, RotationKind::RotationHeld, Some("")),
+        r(5000.0, RotationKind::RotationHeld, Some("h3")),
+        r(3000.0, RotationKind::RotationHeld, Some("h3")),
+        r(600.0, RotationKind::RotationHeld, Some("h3")),
+        r(6500.0, RotationKind::RotateFailed, None),
+        r(100.0, RotationKind::Rotate, None),
+        r(50.0, RotationKind::RotateRefused, Some("?")),
+        r(20.0, RotationKind::RotationCommitted, Some("")),
+        r(10.0, RotationKind::SafetyNetCatch, Some("h3")),
+        r(expired, RotationKind::RotationHeld, None),
+        r(expired, RotationKind::RotationHeld, Some("?")),
+        r(-1.0, RotationKind::RotationHeld, Some("")),
+        r(expired, RotationKind::RotationHeld, Some("h3")),
+    ];
+    input
+}
+
+// The legacy summary is the exact view with unattributed holds folded into "?".
+fn legacy_holds(view: &HoldIdentities) -> BTreeMap<String, Hold> {
+    let mut holds = view.named.clone();
+    if let Some(u) = view.unattributed {
+        holds
+            .entry("?".to_string())
+            .and_modify(|h| {
+                h.n += u.n;
+                h.first = h.first.min(u.first);
+                h.last = h.last.max(u.last);
+            })
+            .or_insert(u);
+    }
+    holds
+}
+
+#[test]
+fn hold_identities_keep_absent_empty_question_mark_and_repeated_names_apart() {
+    let stage = produce(&hold_identity_input()).unwrap();
+    assert!(stage.is_complete(), "gaps: {:?}", stage.gaps);
+    assert_eq!((stage.rotation.len(), stage.dropped), (14, 4));
+    let view = stage.hold_identities();
+    // The oldest absent-subject hold sits on the window's inclusive edge.
+    assert_eq!(view.unattributed, Some(hold(2, ROTATION_HORIZON_S, 900.0)));
+    assert_eq!(
+        view.named,
+        BTreeMap::from([
+            (String::new(), hold(2, 2500.0, 1500.0)),
+            ("?".to_string(), hold(2, 6000.0, 900.0)),
+            ("h3".to_string(), hold(3, 5000.0, 600.0)),
+        ])
+    );
+    let reordered = produce(&reversed(hold_identity_input())).unwrap();
+    assert_eq!(reordered.hold_identities(), view);
+
+    let base = produce(&complete_input()).unwrap().hold_identities();
+    assert_eq!(base.unattributed, None);
+    assert_eq!(
+        base.named,
+        BTreeMap::from([("h3".to_string(), hold(2, 5000.0, 600.0))])
+    );
+    let mut quiet = complete_input();
+    quiet.rotation.clear();
+    assert_eq!(
+        produce(&quiet).unwrap().hold_identities(),
+        HoldIdentities::default()
+    );
+}
+
+#[test]
+fn legacy_hold_summary_still_groups_absent_with_question_mark() {
+    let stage = produce(&hold_identity_input()).unwrap();
+    let rc = &stage.rotation_counts;
+    // Only the non-held rows within the summary hour count as outcomes.
+    assert_eq!(
+        (rc.done, rc.refused_or_failed, rc.committed, rc.safety_net),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(
+        rc.holds,
+        BTreeMap::from([
+            (String::new(), hold(2, 2500.0, 1500.0)),
+            ("?".to_string(), hold(4, ROTATION_HORIZON_S, 900.0)),
+            ("h3".to_string(), hold(3, 5000.0, 600.0)),
+        ])
+    );
+    for input in [complete_input(), hold_identity_input()] {
+        let stage = produce(&input).unwrap();
+        assert_eq!(
+            stage.rotation_counts.holds,
+            legacy_holds(&stage.hold_identities())
+        );
+    }
+}
+
+#[test]
+fn hold_identity_controls_catch_merged_non_held_and_outside_rows() {
+    let input = hold_identity_input();
+    let stage = produce(&input).unwrap();
+    let exact = stage.hold_identities();
+
+    // Keying absence as "?" reproduces the legacy bucket and loses both entries.
+    let mut merged = stage.clone();
+    for e in &mut merged.rotation {
+        if e.subject.as_deref() == Some("?") {
+            e.subject = None;
+        }
+    }
+    let merged = merged.hold_identities();
+    assert_eq!(
+        merged.unattributed.as_ref(),
+        stage.rotation_counts.holds.get("?")
+    );
+    assert_ne!(merged, exact);
+
+    for subject in HOLD_IDENTITIES {
+        let mut counted = stage.clone();
+        let row = counted
+            .rotation
+            .iter_mut()
+            .find(|e| e.kind != RotationKind::RotationHeld && e.subject.as_deref() == subject)
+            .unwrap();
+        row.kind = RotationKind::RotationHeld;
+        assert_ne!(counted.hold_identities(), exact, "non-held {subject:?}");
+
+        let outside = input
+            .rotation
+            .iter()
+            .find(|e| {
+                e.kind == RotationKind::RotationHeld
+                    && e.subject.as_deref() == subject
+                    && !stage.rotation.contains(*e)
+            })
+            .unwrap();
+        let mut kept = stage.clone();
+        kept.rotation.push(outside.clone());
+        assert_ne!(kept.hold_identities(), exact, "outside {subject:?}");
+    }
+}
+
+#[test]
+fn hold_identities_leave_canonical_stage_and_v1_receipt_bytes_unchanged() {
+    let mut input = hold_identity_input();
+    input.quota.clear();
+    input.demand.clear();
+    input.pools = vec![pool("x", &[], Some(1.0), Some(0.0))];
+    let stage = produce(&input).unwrap();
+    // The rows keep null, "" and "?" apart; the summary still keys absence as "?".
+    let expected = concat!(
+        r#"{"at":1796160000,"complete":true,"#,
+        r#""coverage":{"quota":"covered","rotation":"covered","demand":"covered"},"#,
+        r#""versions":{"quota":100,"rotation":101,"demand":102},"gaps":[],"quota":[],"#,
+        r#""rotation":[{"at":1796152800,"kind":"rotation-held","subject":null},"#,
+        r#"{"at":1796153500,"kind":"rotate-failed","subject":null},"#,
+        r#"{"at":1796154000,"kind":"rotation-held","subject":"?"},"#,
+        r#"{"at":1796155000,"kind":"rotation-held","subject":"h3"},"#,
+        r#"{"at":1796157000,"kind":"rotation-held","subject":"h3"},"#,
+        r#"{"at":1796157500,"kind":"rotation-held","subject":""},"#,
+        r#"{"at":1796158500,"kind":"rotation-held","subject":""},"#,
+        r#"{"at":1796159100,"kind":"rotation-held","subject":null},"#,
+        r#"{"at":1796159100,"kind":"rotation-held","subject":"?"},"#,
+        r#"{"at":1796159400,"kind":"rotation-held","subject":"h3"},"#,
+        r#"{"at":1796159900,"kind":"rotate","subject":null},"#,
+        r#"{"at":1796159950,"kind":"rotate-refused","subject":"?"},"#,
+        r#"{"at":1796159980,"kind":"rotation-committed","subject":""},"#,
+        r#"{"at":1796159990,"kind":"safety-net-catch","subject":"h3"}],"#,
+        r#""demand":{},"#,
+        r#""pools":{"x":{"profiles":[],"capacity_status":"measured","capacity":1,"#,
+        r#""in_use":0,"free":1,"draining":false,"rotation_requests":0,"closed":[],"opened":[]}},"#,
+        r#""waits":{"choices":0,"waits":0,"rotation_requests":0,"opened":0,"closed":0},"#,
+        r#""rotations":{"done":1,"refused_or_failed":1,"committed":1,"safety_net":1,"holds":{"#,
+        r#""":{"n":2,"first":1796157500,"last":1796158500},"#,
+        r#""?":{"n":4,"first":1796152800,"last":1796159100},"#,
+        r#""h3":{"n":3,"first":1796155000,"last":1796159400}}},"#,
+        r#""dropped":4}"#,
+    );
+    assert_eq!(stage.canonical(), expected);
+
+    let binding = native::Binding::new("q", "r", "d", "s", "owner").unwrap();
+    let caller = supply_caller(&binding, stage.at, ["p1", "p2", "p3"]);
+    let plan = native::plan(&binding, &stage, &caller, None).unwrap();
+    let [put] = plan.puts.as_slice() else {
+        panic!("expected a single receipt write");
+    };
+    let receipt = format!(
+        concat!(
+            r#"{{"protocol":"native-slots-stage/v1","owner":"owner","at":1796160000,"#,
+            r#""previous":null,"sources":{{"quota":100,"rotation":101,"demand":102}},"#,
+            r#""caller":{{"version":20,"digest":"{}"}},"#,
+            r#""digest":"2c83b6478eb91e9166bbd77a713db3cd8723648f9da77dd58c59c87465abb795","#,
+            r#""stage":"{}"}}"#,
+        ),
+        caller.digest(),
+        expected.replace('"', "\\\""),
+    );
+    assert_eq!(std::str::from_utf8(&put.value).unwrap(), receipt);
+    assert_eq!(native::Receipt::parse(&put.value).unwrap().stage, expected);
 }

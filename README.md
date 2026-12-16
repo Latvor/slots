@@ -34,7 +34,15 @@ an unknown pool capacity). `Snapshot::canonical`, `digest` and `stage::parity` c
 two `stage::Snapshot` values for deterministic parity (with capacity-relative `free` and
 `draining`); comparing against a live target-relative producer requires a host-supplied
 projection that maps its inputs into a `Snapshot` and keeps target-relative fields distinct.
-Pool, profile, subject and instance names are opaque caller strings. The
+Pool, profile, subject and instance names are opaque caller strings; no subject string
+is reserved. The rotation hold summary (`RotationCounts::holds`, the canonical
+`rotations.holds`) counts a hold whose event names no subject under `"?"`, the same key
+as a hold that names `"?"` itself, while the retained rotation rows keep an absent
+subject (`null`) apart from every name. `Snapshot::hold_identities` reads those rows over
+the whole rotation window and reports unattributed holds separately from holds keyed by
+each exact subject, including `""` and `"?"`, each with its count and first and last
+times. It is computed on request and adds nothing to the canonical stage text, its
+digest or the `native-slots-stage/v1` receipt. The
 module opens no store, bus, file, process or clock; reading the sources, holding the
 pass lock and switching any scheduled command remain the host's job.
 
@@ -93,7 +101,9 @@ crate's `target/` directory for builds and keep test logs separately. The alloca
 discriminate an identified incumbent starvation cycle, tenure churn, compatibility inputs,
 capacity/minimum precedence, rounding, preview, numeric migration/rollback and
 stopped/unknown/absent distinctions. They do not execute Python or operating data. `tests/stage.rs` covers stage
-coverage, windows, demand, pools, refusals and canonical parity; `tests/native.rs`
+coverage, windows, demand, pools, refusals, canonical parity and rotation hold identity,
+pinning the canonical text and v1 receipt bytes of a stage whose holds name no subject,
+`""`, `"?"` and repeated names; `tests/native.rs`
 covers native record binding, caller snapshots, stage receipt transitions and every
 fail-closed mismatch; `tests/grants.rs` drives a scheduler model through handoff, release,
 re-grant, capacity changes and requester crashes before and after handoff and release, and
