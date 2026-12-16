@@ -2797,3 +2797,161 @@ fn failed_refresh_retires_the_old_pass_even_when_retry_puts_are_identical() {
     let (before, after) = retry_after_invalid_expired_demand(previous, bad, expected, valid);
     assert_eq!(before.puts, after.puts);
 }
+
+// A plan can outlive its cached pass, and the replacement pass can publish the
+// same receipt bytes, which are all that confirmation compares. Only the input
+// revision guard separates the two plans at commit, so the transaction carries
+// it exactly, even for adjacent revisions beyond binary64 precision.
+#[test]
+fn cached_plan_keeps_its_wire_revision_when_replacement_puts_are_identical() {
+    let key = "input/revision";
+    let now = clock(AT_US);
+    let target = format!(
+        r#"{{"namespace":"{STAGE}","key":[{}],"expected":"#,
+        key_bytes(key)
+    );
+    let guard = |revision: u64| format!(r#"{target}{{"Version":{revision}}}}}"#);
+    for first in [501, 1_u64 << 53] {
+        let next = first + 1;
+        for advance in [false, true] {
+            let prior = advance.then(|| committed(&planned(AT - 60.0, None).unwrap(), 500));
+            let cache = PassCache::new(binding(), key).unwrap();
+            let load = |revision, instance| {
+                cache
+                    .get_or_load(revision, now, |_| {
+                        Ok(pass_with_demand(revision, expired_demand_row(instance)))
+                    })
+                    .unwrap()
+            };
+            let old = load(first, "first");
+            let stale = old.plan(prior.as_ref(), now).unwrap();
+            assert_eq!(stale.receipt.previous, prior.as_ref().map(|r| r.version));
+            let before = stale.transaction(None);
+            let fresh = load(next, "second").plan(prior.as_ref(), now).unwrap();
+            assert_eq!(
+                old.plan(prior.as_ref(), now).unwrap_err(),
+                PublishError::PassReplaced
+            );
+            assert_eq!(stale.puts, fresh.puts);
+            assert_eq!(stale.transaction(None), before);
+            let guards = before.split_once(r#"],"lease_guards":"#).unwrap().0;
+            assert_eq!(guards.matches(&target).count(), 1);
+            assert_eq!(guards.matches(&guard(first)).count(), 1);
+            assert_eq!(
+                fresh.transaction(None),
+                before.replace(&guard(first), &guard(next))
+            );
+
+            // Add the host's revision record to the simulated guard lookup
+            // only. Every source marker still matches both plans.
+            let store_at = |revision| {
+                let mut store = CoverageStore::new(false);
+                store.receipt = prior.clone();
+                store.seq = revision;
+                store
+                    .input
+                    .before
+                    .push(Record::new(STAGE, key, "{}", revision));
+                store
+            };
+            assert_eq!(store_at(first).commit(&stale), Some(first + 1));
+            let mut store = store_at(next);
+            assert_eq!(store.commit(&stale), None);
+            assert_eq!(store.seq, next);
+            assert_eq!(store.receipt, prior);
+            let version = store.commit(&fresh).unwrap();
+            assert_eq!(version, next + 1);
+            let row = store.receipt.unwrap();
+            for p in [&fresh, &stale] {
+                assert_eq!(
+                    confirm(p, &[version], std::slice::from_ref(&row)).unwrap(),
+                    fresh.receipt
+                );
+            }
+        }
+    }
+}
+
+// The store can advance before the cache learns of a new revision, or after
+// the receipt commits but before its readback is confirmed. A failed refresh
+// between the two never readmits the old plan, pass or revision.
+#[test]
+fn cached_revision_is_checked_at_commit_even_when_refresh_fails() {
+    let key = "inputs";
+    let now = clock(AT_US);
+    let advance_revision = |store: &mut CoverageStore| {
+        store.seq += 1;
+        store.input.before.retain(|r| r.namespace != STAGE);
+        store
+            .input
+            .before
+            .push(Record::new(STAGE, key, "{}", store.seq));
+        store.seq
+    };
+    for advance in [false, true] {
+        let prior = advance.then(|| committed(&planned(AT - 60.0, None).unwrap(), 500));
+        let mut store = CoverageStore::new(false);
+        store.receipt = prior.clone();
+        let cache = PassCache::new(binding(), key).unwrap();
+        let first = advance_revision(&mut store);
+        let old = cache
+            .get_or_load(first, now, |_| Ok(pass_records(first)))
+            .unwrap();
+        let queued = old.plan(prior.as_ref(), now).unwrap();
+
+        // Until a reader witnesses the change, the old pass can still plan.
+        let next = advance_revision(&mut store);
+        assert_eq!(old.plan(prior.as_ref(), now).unwrap(), queued);
+        let refused = |store: &mut CoverageStore| {
+            assert_eq!(store.commit(&queued), None);
+            assert_eq!(store.seq, next);
+            assert_eq!(store.receipt, prior);
+        };
+        refused(&mut store);
+
+        let failed = cache.get_or_load(next, now, |_| {
+            assert_eq!(
+                old.plan(prior.as_ref(), now).unwrap_err(),
+                PublishError::PassReplaced
+            );
+            Err(BindError::CallerAbsent)
+        });
+        assert_eq!(failed.unwrap_err(), BindError::CallerAbsent);
+        let retired = || {
+            assert_eq!(
+                old.plan(prior.as_ref(), now).unwrap_err(),
+                PublishError::PassReplaced
+            );
+            assert_eq!(
+                cache
+                    .get_or_load(first, now, |_| unreachable!())
+                    .unwrap_err(),
+                BindError::CallerMoved
+            );
+        };
+        retired();
+        refused(&mut store);
+
+        let retry = cache
+            .get_or_load(next, now, |_| Ok(pass_records(next)))
+            .unwrap();
+        retired();
+        let fresh = retry.plan(prior.as_ref(), now).unwrap();
+        assert_eq!(fresh.puts, queued.puts);
+        let version = store.commit(&fresh).unwrap();
+        assert_eq!(version, next + 1);
+
+        let later = advance_revision(&mut store);
+        cache
+            .get_or_load(later, now, |_| Ok(pass_records(later)))
+            .unwrap();
+        assert_eq!(
+            retry.plan(prior.as_ref(), now).unwrap_err(),
+            PublishError::PassReplaced
+        );
+        assert_eq!(
+            confirm(&fresh, &[version], &[store.receipt.unwrap()]).unwrap(),
+            fresh.receipt
+        );
+    }
+}
