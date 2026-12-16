@@ -3817,3 +3817,174 @@ fn reset_equality_receipt_distinguishes_activation_at_the_lower_clock_bound() {
     );
     assert_ne!(certain.digest, uncertain.digest);
 }
+
+// Two acquisition intervals share an upper bound, and so a stage time, but
+// only the later lower bound proves the head was set. Direct planning and the
+// first cache bind refuse the other interval in either direction until a
+// corrected retry at the same revision. A cached pass keeps its original
+// activation, clock and receipt while either or both endpoints advance,
+// refuses either endpoint regressing whether the other is fixed or advancing,
+// and expires at reset. A fresh revision at a later lower bound binds an
+// active override and retires the old pass.
+#[test]
+fn weekly_interval_binds_exactly_and_cached_reuse_keeps_its_original_evidence() {
+    let b = binding();
+    let lo = AT_US - 4;
+    let reset = AT_US + 120;
+    let obs = weekly_rows("p1", lo - 1, reset, reset).0;
+    let head = weekly_rows("p1", lo + 1, reset, reset).1;
+    let interval = |from| Clock::new(from, AT_US).unwrap();
+    assert_eq!(
+        interval(lo).stage_seconds(),
+        interval(lo + 1).stage_seconds()
+    );
+    let records = |revision, acquired, evidence| {
+        let mut r = pass_records(revision);
+        r.clock = acquired;
+        r.stage.pools.truncate(1);
+        r.stage.pools[0].profiles.truncate(1);
+        r.weekly = Some(
+            WeeklySnapshot::bind(&b, evidence, &[weekly_read("p1", &obs, Some(&head))]).unwrap(),
+        );
+        r
+    };
+    for (start, peer, active) in [(lo, lo + 1, false), (lo + 1, lo, true)] {
+        let (acquired, other) = (interval(start), interval(peer));
+        let r = records(501, acquired, acquired);
+        let stage = produce(&b, &r.stage).unwrap();
+        let caller = caller_snapshot(&b, &r.caller).unwrap();
+        let weekly = r.weekly.as_ref().unwrap();
+        let direct = |now| plan_with_deadlines(&b, &stage, &caller, None, weekly, now);
+        assert_eq!(direct(other).unwrap_err(), PublishError::CallerClock);
+        let mut expected = direct(acquired).unwrap();
+        expected.guards.push(Guard {
+            namespace: STAGE.into(),
+            key: "inputs".into(),
+            expected: Expected::Version(501),
+        });
+        let flag = format!(r#""override_active":{active}"#);
+        assert!(expected.receipt.stage.contains(&flag));
+
+        let cache = PassCache::new(b.clone(), "inputs").unwrap();
+        assert_eq!(
+            cache
+                .get_or_load(501, acquired, |_| Ok(records(501, acquired, other)))
+                .unwrap_err(),
+            BindError::InvalidBinding("weekly data belongs to another pass")
+        );
+        let pass = cache.get_or_load(501, acquired, |_| Ok(r)).unwrap();
+        assert_eq!(pass.plan(None, acquired).unwrap(), expected);
+
+        for (l, h) in [
+            (start - 1, AT_US),
+            (start - 1, AT_US + 1),
+            (start, AT_US - 1),
+            (start + 1, AT_US - 1),
+        ] {
+            let time = Clock::new(l, h).unwrap();
+            assert_eq!(
+                pass.plan(None, time).unwrap_err(),
+                PublishError::CallerClock
+            );
+            assert_eq!(
+                cache
+                    .get_or_load(501, time, |_| unreachable!())
+                    .unwrap_err(),
+                BindError::InvalidClock
+            );
+        }
+        for time in [
+            Clock::new(start, reset - 1).unwrap(),
+            clock(AT_US),
+            clock(reset - 1),
+        ] {
+            let hit = cache.get_or_load(501, time, |_| unreachable!()).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&hit, &pass));
+            let w = hit.weekly.as_ref().unwrap();
+            assert_eq!(
+                (w.clock(), w.windows()["p1"].override_active),
+                (acquired, active)
+            );
+            assert_eq!(hit.plan(None, time).unwrap(), expected);
+        }
+        assert_eq!(
+            pass.plan(None, clock(reset)).unwrap_err(),
+            PublishError::CallerClock
+        );
+        assert_eq!(
+            cache
+                .get_or_load(501, clock(reset), |_| unreachable!())
+                .unwrap_err(),
+            BindError::InvalidClock
+        );
+
+        let later = interval(lo + 2);
+        let fresh = cache
+            .get_or_load(502, later, |_| Ok(records(502, later, later)))
+            .unwrap();
+        assert!(fresh.weekly.as_ref().unwrap().windows()["p1"].override_active);
+        let updated = fresh.plan(None, later).unwrap();
+        assert!(updated.receipt.stage.contains(r#""override_active":true"#));
+        assert_ne!(updated.receipt.digest, expected.receipt.digest);
+        assert_eq!(
+            pass.plan(None, later).unwrap_err(),
+            PublishError::PassReplaced
+        );
+    }
+}
+
+// The same upper bound gives two acquisition intervals one stage time and,
+// with every source and weekly version equal, identical guards. Only the lower
+// bound in the receipt separates them. Each plan, also reused from its cache at
+// a later clock, confirms its own readback and refuses the other's.
+#[test]
+fn weekly_receipt_readback_binds_the_lower_clock_bound_under_identical_guards() {
+    let b = binding();
+    let (obs, head) = weekly_rows("p1", AT_US - 10, AT_US + 500, AT_US + 120);
+    let later = clock(AT_US + 1);
+    let make = |lo: u64| {
+        let at = Clock::new(lo, AT_US).unwrap();
+        let cache = PassCache::new(b.clone(), "inputs").unwrap();
+        let pass = cache
+            .get_or_load(501, at, |binding| {
+                let mut r = pass_records(501);
+                r.clock = at;
+                r.stage.pools.truncate(1);
+                r.stage.pools[0].profiles.truncate(1);
+                r.weekly = Some(WeeklySnapshot::bind(
+                    binding,
+                    at,
+                    &[weekly_read("p1", &obs, Some(&head))],
+                )?);
+                Ok(r)
+            })
+            .unwrap();
+        let plan = pass.plan(None, at).unwrap();
+        let hit = cache.get_or_load(501, later, |_| unreachable!()).unwrap();
+        assert_eq!(hit.plan(None, later).unwrap(), plan);
+        let interval = format!(r#""clock_lo_us":{lo},"clock_hi_us":{AT_US},"#);
+        assert!(plan.receipt.stage.contains(&interval));
+        assert_eq!(
+            confirm(&plan, &[502], &[committed(&plan, 502)]).unwrap(),
+            plan.receipt
+        );
+        plan
+    };
+    let (wide, narrow) = (make(AT_US - 3), make(AT_US - 2));
+    assert_eq!(wide.guards, narrow.guards);
+    let lower = |lo: u64| format!(r#""clock_lo_us":{lo},"#);
+    assert_eq!(
+        wide.receipt
+            .stage
+            .replace(&lower(AT_US - 3), &lower(AT_US - 2)),
+        narrow.receipt.stage
+    );
+    assert_ne!(wide.receipt.digest, narrow.receipt.digest);
+    assert_ne!(wide.receipt.caller_digest, narrow.receipt.caller_digest);
+    for (expected, other) in [(&wide, &narrow), (&narrow, &wide)] {
+        assert_eq!(
+            confirm(expected, &[502], &[committed(other, 502)]),
+            Err(PublishError::ReadbackMismatch(RECEIPT_KEY.into()))
+        );
+    }
+}
