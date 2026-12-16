@@ -1346,6 +1346,38 @@ fn malformed_reads_refuse() {
     assert!(matches!(refuse(&d), GrantError::Malformed { .. }));
 }
 
+/// A read sequence is accepted from 1 through 2^53 inclusive. The exact upper
+/// bound accounts like any other sequence, and both refusals, at zero and one
+/// past the bound, name that range rather than calling the sequence zero.
+#[test]
+fn read_sequence_upper_bound_accounts_and_refusals_name_the_range() {
+    const LIMIT: u64 = 1 << 53;
+    let d = released_model();
+    let ordinary = account(&binding(), &d.acquire(AT)).unwrap();
+
+    let mut acq = d.acquire(AT);
+    acq.read_seq = LIMIT;
+    let bound = account(&binding(), &acq).unwrap();
+    assert_eq!(bound.read_seq, LIMIT);
+    assert_eq!(bound.accounting, ordinary.accounting);
+
+    for read_seq in [0, LIMIT + 1] {
+        let mut acq = d.acquire(AT);
+        acq.read_seq = read_seq;
+        let refused = account(&binding(), &acq).unwrap_err();
+        assert_eq!(refused, GrantError::InvalidReadSequence);
+        let diagnostic = refused.to_string();
+        assert_eq!(
+            diagnostic, "read sequence is outside 1..=2^53",
+            "read_seq {read_seq}"
+        );
+        assert!(
+            !diagnostic.contains("zero"),
+            "read_seq {read_seq}: {diagnostic}"
+        );
+    }
+}
+
 #[test]
 fn binding_and_contract_validation() {
     assert!(GrantBinding::new(SCHED, SCHED, OWNER, contract()).is_err());

@@ -532,7 +532,7 @@ impl fmt::Display for GrantError {
         match self {
             Self::InvalidBinding(why) => write!(f, "invalid grant binding: {why}"),
             Self::InvalidClock => write!(f, "pass clock is not a finite nonnegative time"),
-            Self::InvalidReadSequence => write!(f, "read sequence is zero"),
+            Self::InvalidReadSequence => write!(f, "read sequence is outside 1..=2^53"),
             Self::CapacityAbsent => write!(f, "capacity cut was not read"),
             Self::Foreign { namespace, key } => {
                 write!(f, "record {namespace}/{key} is outside the bound contract")
