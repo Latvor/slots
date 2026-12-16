@@ -2767,3 +2767,207 @@ fn exact_memory_limit_round_trips_and_one_more_unit_preserves_the_receipt() {
     assert_eq!(next, GrantTransition::Advance { from: AT, version });
     assert_eq!(recovered.accounting.measured["mem"], max - 1);
 }
+
+// Vary one record version at a time with a valid, fixed read sequence.
+// These synthetic API inputs do not assume a store can return a row newer
+// than its read sequence.
+#[test]
+fn grant_source_versions_must_round_trip_before_a_put_is_planned() {
+    const LIMIT: u64 = 1 << 53;
+    let m = released_model();
+    let b = binding();
+    let census = census_of(&[BUILD]);
+    for key in [
+        "meta/ranked-capacity",
+        "ticket/7",
+        "launch/7",
+        "task-grant/7",
+    ] {
+        for version in [LIMIT, LIMIT + 1] {
+            let mut a = m.acquire(AT);
+            a.read_seq = LIMIT;
+            let row = a
+                .capacity
+                .iter_mut()
+                .chain(a.rows.iter_mut())
+                .find(|r| r.key == key)
+                .unwrap();
+            row.version = version;
+            let snap = account_with_running_census(&b, &a, &census).unwrap();
+            assert_eq!(account(&b, &a).unwrap(), snap);
+            let job = snap.accounting.job(BUILD).unwrap();
+            let observed = match key {
+                "meta/ranked-capacity" => snap.accounting.capacity_version,
+                "ticket/7" => job.versions.ticket,
+                "launch/7" => job.versions.launch.unwrap(),
+                "task-grant/7" => job.versions.custody.unwrap(),
+                _ => unreachable!(),
+            };
+            assert_eq!(observed, version);
+            let result = plan(&b, &snap, None);
+            if version > LIMIT {
+                assert_eq!(
+                    result.unwrap_err(),
+                    GrantError::MalformedReceipt("receipt accounting"),
+                    "{key}"
+                );
+                continue;
+            }
+            let p = result.unwrap();
+            assert_eq!(p.transition, GrantTransition::Initial);
+            assert!(p.guards.contains(&Guard {
+                namespace: SCHED.into(),
+                key: key.into(),
+                expected: Expected::Version(version)
+            }));
+            assert_eq!(p.puts.len(), 1);
+            let parsed = GrantReceipt::parse(&p.puts[0].value).unwrap();
+            assert_eq!(parsed, p.receipt);
+            assert_eq!(parsed.accounting, snap.accounting);
+        }
+    }
+}
+
+// Keep prior receipt bytes fixed. Its store version is readback metadata
+// on Current, but an Advance must encode it as the predecessor.
+#[test]
+fn current_can_confirm_a_resident_version_too_large_for_advance() {
+    const LIMIT: u64 = 1 << 53;
+    let mut m = released_model();
+    let b = binding();
+    let (_, initial) = m.publish(AT);
+    let original = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    let unchanged = m.snapshot(AT + 1.0);
+    m.set_capacity(2, 2);
+    let changed = m.snapshot(AT + 2.0);
+    assert_ne!(changed.accounting.digest(), initial.digest);
+    for version in [LIMIT, LIMIT + 1] {
+        let mut resident = original.clone();
+        resident.version = version;
+        let current = plan(&b, &unchanged, Some(&resident)).unwrap();
+        assert_eq!(current.transition, GrantTransition::Current { version });
+        assert!(current.puts.is_empty());
+        assert!(current.transaction(None).is_none());
+        assert_eq!(
+            confirm(&current, &[], std::slice::from_ref(&resident)).unwrap(),
+            initial
+        );
+        let mut wrong = resident.clone();
+        wrong.version = if version == LIMIT { LIMIT + 1 } else { LIMIT };
+        assert_eq!(
+            confirm(&current, &[], &[wrong]).unwrap_err(),
+            GrantError::ReadbackMismatch(GRANTS_RECEIPT_KEY.into())
+        );
+
+        let result = plan(&b, &changed, Some(&resident));
+        if version > LIMIT {
+            assert_eq!(
+                result.unwrap_err(),
+                GrantError::MalformedReceipt("receipt previous version is invalid")
+            );
+            continue;
+        }
+        let advance = result.unwrap();
+        assert_eq!(
+            advance.transition,
+            GrantTransition::Advance { from: AT, version }
+        );
+        assert_eq!(advance.puts.len(), 1);
+        let parsed = GrantReceipt::parse(&advance.puts[0].value).unwrap();
+        assert_eq!(parsed.previous, Some(version));
+        assert_eq!(parsed, advance.receipt);
+        assert_eq!(parsed.accounting, changed.accounting);
+    }
+}
+
+// With one shared sequence, a valid read can publish just beyond the
+// encoding limit. Reusing that read differs from taking a new one.
+#[test]
+fn receipt_commit_crossing_the_read_limit_preserves_the_last_valid_snapshot() {
+    const LIMIT: u64 = 1 << 53;
+    let mut m = released_model();
+    let b = binding();
+    let (_, first) = m.publish(AT);
+    let prior = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    m.bus.seq = LIMIT - 1;
+    m.set_capacity(2, 2);
+    let cut = m.snapshot(AT + 1.0);
+    assert_eq!(cut.read_seq, LIMIT);
+    assert_eq!(cut.accounting.capacity_version, LIMIT);
+    let (transition, next) = m.publish(AT + 1.0);
+    assert_eq!(
+        transition,
+        GrantTransition::Advance {
+            from: first.at,
+            version: prior.version
+        }
+    );
+    let row = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    assert_eq!(row.version, LIMIT + 1);
+    assert_eq!(GrantReceipt::parse(&row.value).unwrap(), next);
+    let replay = plan(&b, &cut, Some(&row)).unwrap();
+    assert_eq!(
+        replay.transition,
+        GrantTransition::Current {
+            version: row.version
+        }
+    );
+    assert!(replay.puts.is_empty());
+    assert_eq!(confirm(&replay, &[], &[row]).unwrap(), next);
+    let fresh = m.acquire(AT + 2.0);
+    assert_eq!(fresh.read_seq, LIMIT + 1);
+    assert_eq!(
+        account(&b, &fresh).unwrap_err(),
+        GrantError::InvalidReadSequence
+    );
+    assert_eq!(
+        account_with_running_census(&b, &fresh, &census_of(&[BUILD])).unwrap_err(),
+        GrantError::InvalidReadSequence
+    );
+}
+
+#[test]
+fn advance_confirmation_distinguishes_adjacent_versions_at_the_read_limit() {
+    const LIMIT: u64 = 1 << 53;
+    let mut m = Model::new(1);
+    m.publish(AT);
+    let original = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+
+    // Rewriting the unchanged receipt after a capacity change places its
+    // version at the last valid read sequence on the same bus.
+    m.bus.seq = LIMIT - 2;
+    m.set_capacity(2, 2);
+    m.bus.put(RECEIPTS, GRANTS_RECEIPT_KEY, original.value);
+    let prior = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    assert_eq!(prior.version, LIMIT);
+    let snap = m.snapshot(AT + 1.0);
+    let p = plan(&binding(), &snap, Some(&prior)).unwrap();
+    assert_eq!(
+        p.transition,
+        GrantTransition::Advance {
+            from: AT,
+            version: LIMIT
+        }
+    );
+    assert_eq!(p.receipt.previous, Some(LIMIT));
+
+    let committed = m.bus.commit(&p.guards, &p.puts).unwrap();
+    assert_eq!(committed, [LIMIT + 1]);
+    let mut row = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    assert_eq!(
+        confirm(&p, &committed, std::slice::from_ref(&row)).unwrap(),
+        p.receipt
+    );
+
+    // These versions coincide as f64. Matching bytes still require the
+    // exact committed version, and that version must exceed the predecessor.
+    row.version = LIMIT;
+    assert_eq!(
+        confirm(&p, &committed, std::slice::from_ref(&row)).unwrap_err(),
+        GrantError::ReadbackMismatch(GRANTS_RECEIPT_KEY.into())
+    );
+    assert_eq!(
+        confirm(&p, &[LIMIT], &[row]).unwrap_err(),
+        GrantError::CommitMismatch
+    );
+}
