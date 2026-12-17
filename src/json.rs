@@ -391,6 +391,8 @@ pub(crate) struct Writer {
     counted: Option<usize>,
     #[cfg(test)]
     pub(crate) integer_trace: Option<Vec<u64>>,
+    #[cfg(test)]
+    measured_whole: Option<u64>,
 }
 
 /// Count the exact UTF-8 fragments emitted by Display, including signs and zeros.
@@ -451,6 +453,10 @@ impl Writer {
             // the same decimal width as their unsigned representation.
             let whole = value as u64;
             if whole <= (1_u64 << 53) && whole as f64 == value {
+                #[cfg(test)]
+                {
+                    self.measured_whole = Some(whole);
+                }
                 *n += whole.max(1).ilog10() as usize + 1;
             } else {
                 write!(ByteCount(n), "{}", zero(value)).expect("byte counting cannot fail");
@@ -657,6 +663,35 @@ mod tests {
         w.bytes(b"hi");
         w.close(']');
         assert_eq!(w.out, r#"["a\"b\\c\n\u0001",0,[104,105]]"#);
+    }
+
+    #[test]
+    fn float_sizing_uses_integer_width_only_in_the_exact_range() {
+        // Matching widths alone cannot distinguish Display from a saturating
+        // cast. In particular, u64::MAX rounds to 2^64 when cast back to f64.
+        let limit = 1_u64 << 53;
+        let edge = limit as f64;
+        let saturated = u64::MAX as f64;
+        for (value, expected) in [
+            (0.0, Some(0)),
+            (-0.0, Some(0)),
+            (1.0, Some(1)),
+            (1.5, None),
+            (-1.0, None),
+            (edge.next_down(), Some(limit - 1)),
+            (edge, Some(limit)),
+            (edge.next_up(), None),
+            (-edge, None),
+            (saturated.next_down(), None),
+            (saturated, None),
+            (saturated.next_up(), None),
+        ] {
+            let len = Writer::measure(|w| {
+                w.num(value);
+                assert_eq!(w.measured_whole, expected, "{value:?}");
+            });
+            assert_eq!(len, zero(value).to_string().len(), "{value:?}");
+        }
     }
 
     #[test]
