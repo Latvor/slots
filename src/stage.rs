@@ -734,7 +734,7 @@ impl Snapshot {
         w.open('{');
         for (source, version) in &self.versions {
             w.key(source.name());
-            w.raw(&version.to_string());
+            w.int(*version);
         }
         w.close('}');
         w.key("gaps");
@@ -780,14 +780,14 @@ impl Snapshot {
             w.key("at");
             w.num(row.at);
             w.key("running");
-            w.raw(&row.running.to_string());
+            w.int(row.running);
             w.key("could_use");
-            w.raw(&row.could_use.to_string());
+            w.int(row.could_use);
             w.key("waiting");
             w.raw(if row.waiting { "true" } else { "false" });
             w.key("max_acting");
             match row.max_acting {
-                Some(n) => w.raw(&n.to_string()),
+                Some(n) => w.int(n),
                 None => w.raw("null"),
             }
             w.close('}');
@@ -824,7 +824,7 @@ impl Snapshot {
                 }
             }
             w.key("rotation_requests");
-            w.raw(&pool.rotation_requests.to_string());
+            w.int(pool.rotation_requests);
             w.key("closed");
             w.strs(&pool.closed);
             w.key("opened");
@@ -843,7 +843,7 @@ impl Snapshot {
             ("closed", q.closed),
         ] {
             w.key(name);
-            w.raw(&n.to_string());
+            w.int(n);
         }
         w.close('}');
         let r = &self.rotation_counts;
@@ -856,7 +856,7 @@ impl Snapshot {
             ("safety_net", r.safety_net),
         ] {
             w.key(name);
-            w.raw(&n.to_string());
+            w.int(n);
         }
         w.key("holds");
         w.open('{');
@@ -864,7 +864,7 @@ impl Snapshot {
             w.key(subject);
             w.open('{');
             w.key("n");
-            w.raw(&hold.n.to_string());
+            w.int(hold.n);
             w.key("first");
             w.num(hold.first);
             w.key("last");
@@ -874,7 +874,7 @@ impl Snapshot {
         w.close('}');
         w.close('}');
         w.key("dropped");
-        w.raw(&self.dropped.to_string());
+        w.int(self.dropped);
         if let Some(evidence) = weekly {
             w.key("weekly_pacing");
             w.raw(evidence);
@@ -1063,10 +1063,19 @@ mod tests {
         for complete in [false, true] {
             if complete {
                 s.gaps.clear();
+                let row = s.demand.get_mut(name).unwrap();
+                row.running = 0;
+                row.could_use = 10;
+                row.max_acting = Some(u64::MAX);
             }
             for evidence in [None, Some(weekly)] {
                 let text = s.canonical_with_weekly(evidence);
                 assert_eq!(s.is_complete(), complete);
+                if complete {
+                    assert!(text.contains(
+                        r#""running":0,"could_use":10,"waiting":true,"max_acting":18446744073709551615"#
+                    ));
+                }
                 assert_eq!(
                     s.canonical_len_with_weekly(evidence.map(str::len)),
                     text.len(),
@@ -1085,6 +1094,183 @@ mod tests {
                     "{kept}"
                 );
             }
+        }
+    }
+
+    // Zero, both sides of every power of ten, the exact JSON integer edge and
+    // the unsigned maxima: every decimal width a stage counter can take.
+    fn decimal_edges() -> Vec<u64> {
+        let mut edges = vec![0, u64::from(u32::MAX), 1 << 53, u64::MAX - 1, u64::MAX];
+        let mut power = Some(1_u64);
+        while let Some(p) = power {
+            edges.extend([p - 1, p, p + 1]);
+            power = p.checked_mul(10);
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        edges
+    }
+
+    /// A complete stage carrying `n` in its twenty unsigned fields, in
+    /// canonical order: three versions, two demand rows (the second without
+    /// `max_acting`), pool rotation requests, five quota counts, four rotation
+    /// counts, one hold and the dropped rows.
+    fn integer_stage(n: [u64; 20]) -> Snapshot {
+        Snapshot {
+            at: 0.0,
+            coverage: BTreeMap::from(Source::ALL.map(|s| (s, Coverage::Covered))),
+            versions: BTreeMap::from([
+                (Source::Quota, n[0]),
+                (Source::Rotation, n[1]),
+                (Source::Demand, n[2]),
+            ]),
+            quota: Vec::new(),
+            rotation: Vec::new(),
+            demand: BTreeMap::from([
+                (
+                    "a".into(),
+                    DemandRow {
+                        at: 1.5,
+                        instance: "a".into(),
+                        running: n[3],
+                        could_use: n[4],
+                        waiting: false,
+                        max_acting: Some(n[5]),
+                    },
+                ),
+                (
+                    "b".into(),
+                    DemandRow {
+                        at: 2.0,
+                        instance: "b".into(),
+                        running: n[6],
+                        could_use: n[7],
+                        waiting: true,
+                        max_acting: None,
+                    },
+                ),
+            ]),
+            pools: vec![PoolStage {
+                name: "p".into(),
+                profiles: vec!["q".into()],
+                measure: Measure::Measured {
+                    capacity: 8.0,
+                    usage: 2.5,
+                    free: 5.5,
+                    draining: false,
+                },
+                rotation_requests: n[8],
+                closed: Vec::new(),
+                opened: vec!["q".into()],
+            }],
+            quota_counts: QuotaCounts {
+                choices: n[9],
+                waits: n[10],
+                rotation_requests: n[11],
+                opened: n[12],
+                closed: n[13],
+            },
+            rotation_counts: RotationCounts {
+                done: n[14],
+                refused_or_failed: n[15],
+                committed: n[16],
+                safety_net: n[17],
+                holds: BTreeMap::from([(
+                    "s".into(),
+                    Hold {
+                        n: n[18],
+                        first: 3.0,
+                        last: 4.25,
+                    },
+                )]),
+            },
+            dropped: n[19],
+            gaps: Vec::new(),
+        }
+    }
+
+    // The text `integer_stage` had when every unsigned field was written as a
+    // decimal string, with `%` where each of the twenty values goes.
+    const INTEGER_STAGE: &str = concat!(
+        r#"{"at":0,"complete":true,"#,
+        r#""coverage":{"quota":"covered","rotation":"covered","demand":"covered"},"#,
+        r#""versions":{"quota":%,"rotation":%,"demand":%},"#,
+        r#""gaps":[],"quota":[],"rotation":[],"#,
+        r#""demand":{"a":{"at":1.5,"running":%,"could_use":%,"waiting":false,"max_acting":%},"#,
+        r#""b":{"at":2,"running":%,"could_use":%,"waiting":true,"max_acting":null}},"#,
+        r#""pools":{"p":{"profiles":["q"],"capacity_status":"measured","capacity":8,"#,
+        r#""in_use":2.5,"free":5.5,"draining":false,"#,
+        r#""rotation_requests":%,"closed":[],"opened":["q"]}},"#,
+        r#""waits":{"choices":%,"waits":%,"rotation_requests":%,"opened":%,"closed":%},"#,
+        r#""rotations":{"done":%,"refused_or_failed":%,"committed":%,"safety_net":%,"#,
+        r#""holds":{"s":{"n":%,"first":3,"last":4.25}}},"#,
+        r#""dropped":%"#,
+    );
+
+    fn original_integer_text(n: [u64; 20], weekly: Option<&str>) -> String {
+        assert_eq!(INTEGER_STAGE.matches('%').count(), n.len());
+        let mut pieces = INTEGER_STAGE.split('%');
+        let mut text = String::from(pieces.next().unwrap());
+        for (value, piece) in n.iter().zip(pieces) {
+            text.push_str(&value.to_string());
+            text.push_str(piece);
+        }
+        if let Some(evidence) = weekly {
+            text.push_str(r#","weekly_pacing":"#);
+            text.push_str(evidence);
+        }
+        text.push('}');
+        text
+    }
+
+    #[test]
+    fn unsigned_stage_fields_keep_original_bytes_lengths_and_digests() {
+        let edges = decimal_edges();
+        assert_eq!(edges.len(), 64);
+        let weekly = r#"{"profile":"q","override_active":false}"#;
+        for round in 0..edges.len() {
+            // Every field takes every edge, and no two fields share a value in
+            // one round, so a misplaced or same-width altered value shows.
+            let n: [u64; 20] = std::array::from_fn(|i| edges[(round + i) % edges.len()]);
+            let s = integer_stage(n);
+            assert!(s.is_complete());
+            for evidence in [None, Some(weekly)] {
+                let original = original_integer_text(n, evidence);
+                assert_eq!(s.canonical_with_weekly(evidence), original);
+                // Sizing alone, as admission measures it, without rendering.
+                assert_eq!(
+                    s.canonical_len_with_weekly(evidence.map(str::len)),
+                    original.len(),
+                    "{original}"
+                );
+                assert_eq!(
+                    Writer::measure(|w| s.write_canonical(w, evidence)),
+                    original.len(),
+                    "{original}"
+                );
+            }
+            let original = original_integer_text(n, None);
+            assert_eq!(s.canonical(), original);
+            let digest = original.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+            assert_eq!(s.digest(), digest);
+        }
+    }
+
+    // Text and measured lengths cannot tell `Writer::int` from a decimal
+    // string, so the canonical writer's own source keeps all nine unsigned
+    // sites on the integer writer and formats no temporary integer text.
+    #[test]
+    fn canonical_writer_formats_no_decimal_strings() {
+        let source = include_str!("stage.rs");
+        let body = &source[source.find("fn write_canonical(").unwrap()..];
+        let body = &body[..body.find("fn digest(").unwrap()];
+        assert_eq!(body.matches("w.int(").count(), 9, "{body}");
+        assert_eq!(body.matches("to_string(").count(), 1, "{body}");
+        assert!(body.contains("w.str(&gap.to_string());"), "{body}");
+        for fallback in ["format!", "write!", "w.raw(&"] {
+            assert!(!body.contains(fallback), "{fallback} in {body}");
         }
     }
 }
