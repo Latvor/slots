@@ -4778,3 +4778,167 @@ fn receipt_limit_does_not_narrow_weekly_or_profile_evidence() {
         parsed
     );
 }
+
+// The byte limit applies to the canonical stage including weekly evidence,
+// before escaping that stage into the outer receipt.
+fn check_stage_size_retry(weekly: bool) {
+    let b = binding();
+    let now = clock(AT_US);
+    let records = |padding| {
+        let mut r = pass_records(502);
+        r.stage.pools.truncate(1);
+        r.stage.pools[0].profiles.truncate(1);
+        r.stage.pools[0].name = format!("\u{e9}{}", "x".repeat(padding));
+        if weekly {
+            let (obs, head) = weekly_rows("p1", AT_US, AT_US + 8_000_000, AT_US + 120);
+            r.weekly = Some(
+                WeeklySnapshot::bind(&b, now, &[weekly_read("p1", &obs, Some(&head))]).unwrap(),
+            );
+        }
+        r
+    };
+    let direct = |r: &PassRecords| {
+        let stage = produce(&b, &r.stage).unwrap();
+        let caller = caller_snapshot(&b, &r.caller).unwrap();
+        match &r.weekly {
+            Some(w) => plan_with_deadlines(&b, &stage, &caller, None, w, now),
+            None => plan(&b, &stage, &caller, None),
+        }
+    };
+    let padding = MAX_STAGE_BYTES - direct(&records(0)).unwrap().receipt.stage.len();
+    let oversized = records(padding + 1);
+    if weekly {
+        assert!(produce(&b, &oversized.stage).unwrap().canonical().len() < MAX_STAGE_BYTES);
+    }
+    assert_eq!(direct(&oversized).unwrap_err(), PublishError::StageTooLarge);
+    let cache = PassCache::new(b.clone(), "inputs").unwrap();
+    let old = cache
+        .get_or_load(501, now, |_| Ok(pass_records(501)))
+        .unwrap();
+    let failed = cache.get_or_load(502, now, |_| Ok(oversized));
+    assert_eq!(old.plan(None, now).unwrap_err(), PublishError::PassReplaced);
+    assert_eq!(
+        cache.get_or_load(501, now, |_| unreachable!()).unwrap_err(),
+        BindError::CallerMoved
+    );
+    if let Ok(pass) = &failed {
+        assert_eq!(
+            pass.plan(None, now).unwrap_err(),
+            PublishError::StageTooLarge
+        );
+    }
+    let mut loaded = false;
+    let retry = cache.get_or_load(502, now, |_| {
+        loaded = true;
+        Ok(records(padding))
+    });
+    assert!(loaded, "oversized stage blocked the corrected loader");
+    assert_eq!(
+        failed.err(),
+        Some(BindError::InvalidBinding("stage exceeds the receipt bound"))
+    );
+    let pass = retry.unwrap();
+    let p = pass.plan(None, now).unwrap();
+    assert_eq!(p.receipt.stage.len(), MAX_STAGE_BYTES);
+    assert!(p.puts[0].value.len() > MAX_STAGE_BYTES);
+    assert_eq!(p.receipt.stage.contains(r#""weekly_pacing":"#), weekly);
+    let hit = cache.get_or_load(502, now, |_| unreachable!()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&pass, &hit));
+}
+
+#[test]
+fn oversized_stage_allows_corrected_retry_at_exact_limit() {
+    check_stage_size_retry(false);
+}
+
+#[test]
+fn weekly_evidence_counts_toward_cached_stage_byte_limit() {
+    check_stage_size_retry(true);
+}
+
+// The size limit applies to publishable stages. A preview with an
+// unrelated capacity gap must still identify the missing measurement.
+#[test]
+fn oversized_incomplete_preview_keeps_the_capacity_refusal() {
+    let b = binding();
+    let now = clock(AT_US);
+    let mut r = pass_records(501);
+    r.stage.pools[0].name = "x".repeat(MAX_STAGE_BYTES);
+    r.stage.pools[1].capacity = None;
+    let gap = Gap::CapacityUnknown(r.stage.pools[1].name.clone());
+    let stage = produce(&b, &r.stage).unwrap();
+    assert!(stage.canonical().len() > MAX_STAGE_BYTES);
+    let caller = caller_snapshot(&b, &r.caller).unwrap();
+    let refused = PublishError::Refused(stage::Refusal(vec![gap.clone()]));
+    assert_eq!(plan(&b, &stage, &caller, None).unwrap_err(), refused);
+    let cache = PassCache::new(b, "inputs").unwrap();
+    let preview = cache.get_or_load(501, now, |_| Ok(r)).unwrap();
+    assert_eq!(preview.stage.gaps, vec![gap]);
+    assert_eq!(preview.plan(None, now).unwrap_err(), refused);
+}
+
+// At reset equality the inactive weekly flag takes one more byte than the
+// active flag. Bound the UTF-8 stage, including weekly evidence, before the
+// receipt escapes it a second time.
+#[test]
+fn weekly_flag_can_cross_the_stage_byte_limit_without_changing_the_pool() {
+    let b = binding();
+    let lo = AT_US - 1;
+    let now = Clock::new(lo, AT_US).unwrap();
+    let reset = AT_US + 120;
+    let obs = weekly_rows("p1", lo - 1, reset, reset).0;
+    let records = |set, version, padding| {
+        let mut head = weekly_rows("p1", set, reset, reset).1;
+        head.version = version;
+        let mut r = pass_records(501);
+        r.clock = now;
+        r.stage.pools.truncate(1);
+        let pool = &mut r.stage.pools[0];
+        pool.profiles.truncate(1);
+        pool.name = format!("\u{e9}\"\\{}", "x".repeat(padding));
+        r.weekly =
+            Some(WeeklySnapshot::bind(&b, now, &[weekly_read("p1", &obs, Some(&head))]).unwrap());
+        r
+    };
+    let direct = |r: &PassRecords| {
+        plan_with_deadlines(
+            &b,
+            &produce(&b, &r.stage).unwrap(),
+            &caller_snapshot(&b, &r.caller).unwrap(),
+            None,
+            r.weekly.as_ref().unwrap(),
+            now,
+        )
+    };
+    let size = |set, version| {
+        direct(&records(set, version, 0))
+            .unwrap()
+            .receipt
+            .stage
+            .len()
+    };
+    let padding = MAX_STAGE_BYTES - size(lo, 42);
+    assert_eq!(size(AT_US, 41) + padding, MAX_STAGE_BYTES + 1);
+    let bad = records(AT_US, 41, padding);
+    assert!(matches!(direct(&bad), Err(PublishError::StageTooLarge)));
+    let cache = PassCache::new(b.clone(), "inputs").unwrap();
+    let failed = cache.get_or_load(501, now, |_| Ok(bad));
+    let mut loaded = false;
+    let pass = cache
+        .get_or_load(501, now, |_| {
+            loaded = true;
+            Ok(records(lo, 42, padding))
+        })
+        .unwrap();
+    assert!(loaded, "oversized weekly stage blocked corrected retry");
+    assert!(failed.is_err());
+    let plan = pass.plan(None, now).unwrap();
+    assert_eq!(plan.receipt.stage.len(), MAX_STAGE_BYTES);
+    assert!(plan.puts[0].value.len() > MAX_STAGE_BYTES);
+    assert!(plan.receipt.stage.contains(r#""override_active":true"#));
+    let receipt = Receipt::parse(&plan.puts[0].value).unwrap();
+    assert_eq!(
+        confirm(&plan, &[502], &[committed(&plan, 502)]).unwrap(),
+        receipt
+    );
+}
