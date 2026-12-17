@@ -328,6 +328,15 @@ impl WeeklySnapshot {
 
     pub(crate) fn canonical(&self) -> String {
         let mut w = Writer::default();
+        self.write_canonical(&mut w);
+        w.out
+    }
+
+    pub(crate) fn canonical_len(&self) -> usize {
+        Writer::measure(|w| self.write_canonical(w))
+    }
+
+    fn write_canonical(&self, w: &mut Writer) {
         w.open('{');
         w.key("namespace");
         w.str(&self.namespace);
@@ -368,6 +377,43 @@ impl WeeklySnapshot {
         }
         w.close('}');
         w.close('}');
-        w.out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weekly_measurement_matches_materialized_evidence() {
+        let mut snapshot = WeeklySnapshot {
+            namespace: "quota-\"\\\u{e9}".into(),
+            clock: Clock::new(9, 10).unwrap(),
+            windows: BTreeMap::new(),
+            valid_until_us: 99,
+        };
+        for (index, version) in [9, 10, 99, 100, (1 << 53) + 1, u64::MAX]
+            .into_iter()
+            .enumerate()
+        {
+            let profile = format!("p{index}");
+            let present = index % 3 != 0;
+            snapshot.windows.insert(
+                profile.clone(),
+                WeeklyHorizon {
+                    member: member_key("backend", &profile).unwrap(),
+                    observation_version: version,
+                    observation_sequence: version,
+                    generation: 1,
+                    head_version: present.then_some(version),
+                    override_id: present.then(|| "f".repeat(36)),
+                    raw_reset_us: 1000,
+                    effective_deadline_us: 999,
+                    override_active: index % 3 == 1,
+                    valid_until_us: 99,
+                },
+            );
+            assert_eq!(snapshot.canonical_len(), snapshot.canonical().len());
+        }
     }
 }

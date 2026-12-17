@@ -392,7 +392,7 @@ pub(crate) struct Writer {
 
 impl Writer {
     /// Count quoted values and raw fragments without copying their contents.
-    /// Structural punctuation and numbers still use the normal writer.
+    /// Punctuation and floating point numbers still use the normal writer.
     pub(crate) fn measure(write: impl FnOnce(&mut Self)) -> usize {
         let mut w = Self {
             counted: Some(0),
@@ -436,7 +436,11 @@ impl Writer {
         self.out.push_str(&format!("{}", zero(value)));
     }
     pub(crate) fn int(&mut self, value: u64) {
-        self.out.push_str(&value.to_string());
+        if let Some(n) = &mut self.counted {
+            *n += value.max(1).ilog10() as usize + 1;
+        } else {
+            self.out.push_str(&value.to_string());
+        }
     }
     pub(crate) fn bool(&mut self, value: bool) {
         self.out.push_str(if value { "true" } else { "false" });
@@ -628,6 +632,20 @@ mod tests {
     }
 
     #[test]
+    fn integer_measurement_tracks_decimal_width_changes() {
+        let check = |v: u64| {
+            assert_eq!(Writer::measure(|w| w.int(v)), v.to_string().len(), "{v}");
+        };
+        for exponent in 0..=19 {
+            let power = 10_u64.pow(exponent);
+            for value in [power - 1, power, power + 1] {
+                check(value);
+            }
+        }
+        check(u64::MAX);
+    }
+
+    #[test]
     fn measured_json_matches_written_bytes_for_all_escapes_and_utf8() {
         let mut text: String = (0..=127).map(char::from).collect();
         text.push_str("\u{e9}\u{20ac}\u{1f600}");
@@ -660,18 +678,15 @@ mod tests {
             };
             let mut w = Writer::default();
             write(&mut w);
-            // Measuring keeps punctuation and numbers but never copies a
-            // quoted value or raw fragment.
+            // Measuring keeps punctuation and floats but never copies a
+            // quoted value, integer or raw fragment.
             let mut kept = String::new();
             let n = Writer::measure(|m| {
                 write(m);
                 kept = m.out.clone();
             });
             assert_eq!(n, w.out.len(), "{c:?}");
-            assert_eq!(
-                kept, "{:,:,:[-0.25,18446744073709551615,false,null,,[,],[0,255]]}",
-                "{c:?}"
-            );
+            assert_eq!(kept, "{:,:,:[-0.25,,false,null,,[,],[,]]}", "{c:?}");
         }
     }
 }

@@ -103,8 +103,8 @@ impl CachedPass {
         // Size the same canonical stage as the planner, including weekly
         // evidence. Incomplete snapshots retain their existing gap diagnostics.
         if stage.is_complete() {
-            let evidence = records.weekly.as_ref().map(WeeklySnapshot::canonical);
-            if stage.canonical_len_with_weekly(evidence.as_deref()) > native::MAX_STAGE_BYTES {
+            let evidence = records.weekly.as_ref().map(WeeklySnapshot::canonical_len);
+            if stage.canonical_len_with_weekly(evidence) > native::MAX_STAGE_BYTES {
                 return Err(BindError::InvalidBinding("stage exceeds the receipt bound"));
             }
         }

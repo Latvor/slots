@@ -710,8 +710,11 @@ impl Snapshot {
         w.out
     }
 
-    pub(crate) fn canonical_len_with_weekly(&self, weekly: Option<&str>) -> usize {
-        Writer::measure(|w| self.write_canonical(w, weekly))
+    pub(crate) fn canonical_len_with_weekly(&self, weekly_bytes: Option<usize>) -> usize {
+        // The raw weekly fragment is inserted verbatim. Count its key and
+        // separators in this traversal and its payload exactly once.
+        Writer::measure(|w| self.write_canonical(w, weekly_bytes.map(|_| "")))
+            + weekly_bytes.unwrap_or_default()
     }
 
     fn write_canonical(&self, w: &mut Writer, weekly: Option<&str>) {
@@ -1064,9 +1067,13 @@ mod tests {
             for evidence in [None, Some(weekly)] {
                 let text = s.canonical_with_weekly(evidence);
                 assert_eq!(s.is_complete(), complete);
-                assert_eq!(s.canonical_len_with_weekly(evidence), text.len(), "{text}");
-                // The shared traversal keeps punctuation, numbers and absent
-                // strings; every quoted value and raw fragment is only counted.
+                assert_eq!(
+                    s.canonical_len_with_weekly(evidence.map(str::len)),
+                    text.len(),
+                    "{text}"
+                );
+                // Measurement retains punctuation, floats and nulls. It counts
+                // integers, quoted values and raw fragments without copying them.
                 let mut kept = String::new();
                 let n = Writer::measure(|w| {
                     s.write_canonical(w, evidence);
