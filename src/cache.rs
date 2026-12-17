@@ -71,6 +71,12 @@ impl CachedPass {
         .map(|a| a.until + stage::FRESHNESS_S)
         .fold(caller.sampled + native::CALLER_FRESHNESS_S, f64::min);
         let stage = stage::produce(&input)?;
+        // Admit only weekly evidence that planning accepts, so the revision stays retryable.
+        if let Some(w) = &records.weekly
+            && !native::weekly_profiles_bound(&stage, &caller, w)
+        {
+            return Err(BindError::InvalidBinding("unbound weekly profile"));
+        }
         Ok(Self {
             binding: binding.clone(),
             revision: records.revision,

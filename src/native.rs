@@ -821,6 +821,21 @@ pub fn plan_with_deadlines(
     plan_pass(binding, stage, caller, prior, Some((weekly, now)))
 }
 
+/// Every stage contributor has weekly evidence and every weekly profile is the caller's.
+pub(crate) fn weekly_profiles_bound(
+    stage: &Snapshot,
+    caller: &CallerSnapshot,
+    weekly: &WeeklySnapshot,
+) -> bool {
+    let windows = weekly.windows();
+    stage
+        .pools
+        .iter()
+        .flat_map(|p| &p.profiles)
+        .all(|p| windows.contains_key(p))
+        && windows.keys().all(|p| caller.profiles.contains_key(p))
+}
+
 pub(crate) fn plan_pass(
     binding: &Binding,
     stage: &Snapshot,
@@ -842,14 +857,7 @@ pub(crate) fn plan_pass(
                 "wrong pass or expired projection",
             ));
         }
-        let windows = weekly.windows();
-        if stage
-            .pools
-            .iter()
-            .flat_map(|p| &p.profiles)
-            .any(|p| !windows.contains_key(p))
-            || windows.keys().any(|p| !caller.profiles.contains_key(p))
-        {
+        if !weekly_profiles_bound(stage, caller, weekly) {
             return Err(PublishError::WeeklyEvidence("unbound profile"));
         }
         source_guards.extend(weekly.guards());

@@ -4349,3 +4349,152 @@ fn weekly_retry_binds_adjacent_versions_to_their_own_members() {
         );
     }
 }
+
+// A structurally valid weekly snapshot can still omit a pool contributor or
+// reference a profile absent from the caller. Neither may fill the cache, and a
+// corrected load at the same revision must still run.
+#[test]
+fn unbound_weekly_profiles_leave_the_same_revision_open_for_retry() {
+    let b = binding();
+    let now = clock(AT_US);
+    let row = |profile| weekly_rows(profile, AT_US, AT_US + 8_000_000, AT_US + 120).0;
+    let (a, z, extra, foreign) = (row("p1"), row("p2"), row("p3"), row("p4"));
+    let first = || weekly_read("p1", &a, None);
+    let second = || weekly_read("p2", &z, None);
+    let known = || weekly_read("p3", &extra, None);
+    let unknown = || weekly_read("p4", &foreign, None);
+    let records = |reads: &[WeeklyRead<'_>]| {
+        let mut r = pass_records(502);
+        r.stage.pools.truncate(1);
+        r.weekly = Some(WeeklySnapshot::bind(&b, now, reads).unwrap());
+        r
+    };
+    let pass = records(&[first(), second()]);
+    let stage = produce(&b, &pass.stage).unwrap();
+    let caller = caller_snapshot(&b, &pass.caller).unwrap();
+    let direct = |r: &PassRecords| {
+        plan_with_deadlines(&b, &stage, &caller, None, r.weekly.as_ref().unwrap(), now)
+    };
+    // Both pool profiles are required. Additional members must belong to the caller.
+    for reads in [&[first()][..], &[second()], &[first(), second(), unknown()]] {
+        let cache = PassCache::new(b.clone(), "inputs").unwrap();
+        // Weekly data is optional: a pass without it needs no profile evidence.
+        let old = cache
+            .get_or_load(501, now, |_| Ok(pass_records(501)))
+            .unwrap();
+        old.plan(None, now).unwrap();
+        let bad = records(reads);
+        assert_eq!(
+            direct(&bad),
+            Err(PublishError::WeeklyEvidence("unbound profile"))
+        );
+        assert_eq!(
+            cache.get_or_load(502, now, |_| Ok(bad)).unwrap_err(),
+            BindError::InvalidBinding("unbound weekly profile")
+        );
+        assert_eq!(old.plan(None, now), Err(PublishError::PassReplaced));
+        assert_eq!(
+            cache.get_or_load(501, now, |_| unreachable!()).unwrap_err(),
+            BindError::CallerMoved
+        );
+
+        // A caller-bound member outside the contributing pool remains valid.
+        let good = records(&[first(), second(), known()]);
+        let mut expected = direct(&good).unwrap();
+        expected.guards.push(Guard {
+            namespace: STAGE.into(),
+            key: "inputs".into(),
+            expected: Expected::Version(502),
+        });
+        let mut loaded = false;
+        let retry = cache
+            .get_or_load(502, now, |_| {
+                loaded = true;
+                Ok(good)
+            })
+            .unwrap();
+        assert!(loaded);
+        let plan = retry.plan(None, now).unwrap();
+        assert_eq!(plan, expected);
+        for obs in [&a, &z, &extra] {
+            assert!(plan.guards.contains(&Guard {
+                namespace: QUOTA.into(),
+                key: obs.key.clone(),
+                expected: Expected::Version(obs.version),
+            }));
+        }
+        let hit = cache.get_or_load(502, now, |_| unreachable!()).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&retry, &hit));
+    }
+}
+
+// The stage needs p1 and p2. The caller also knows p3, whose evidence
+// still carries guards and a deadline when supplied. It cannot replace p2.
+#[test]
+fn cached_weekly_retry_preserves_caller_bound_extra_evidence() {
+    let b = binding();
+    let now = clock(AT_US);
+    let reset = AT_US + 500;
+    let deadline = AT_US + 120;
+    let a = weekly_rows("p1", AT_US, reset, reset).0;
+    let z = weekly_rows("p2", AT_US, reset, reset).0;
+    let (extra, head) = weekly_rows("p3", AT_US, reset, deadline);
+    let foreign = weekly_rows("p4", AT_US, reset, reset).0;
+    let records = |reads: &[WeeklyRead<'_>]| {
+        let mut r = pass_records(501);
+        r.stage.pools.truncate(1);
+        r.weekly = Some(WeeklySnapshot::bind(&b, now, reads).unwrap());
+        r
+    };
+    let good = records(&[
+        weekly_read("p1", &a, None),
+        weekly_read("p2", &z, None),
+        weekly_read("p3", &extra, Some(&head)),
+    ]);
+    let stage = produce(&b, &good.stage).unwrap();
+    let caller = caller_snapshot(&b, &good.caller).unwrap();
+    let direct = |r: &PassRecords| {
+        plan_with_deadlines(&b, &stage, &caller, None, r.weekly.as_ref().unwrap(), now)
+    };
+    let cache = PassCache::new(b.clone(), "inputs").unwrap();
+    for bad in [
+        records(&[
+            weekly_read("p1", &a, None),
+            weekly_read("p3", &extra, Some(&head)),
+        ]),
+        records(&[
+            weekly_read("p1", &a, None),
+            weekly_read("p2", &z, None),
+            weekly_read("p4", &foreign, None),
+        ]),
+    ] {
+        assert_eq!(
+            direct(&bad),
+            Err(PublishError::WeeklyEvidence("unbound profile"))
+        );
+        assert!(matches!(
+            cache.get_or_load(501, now, |_| Ok(bad)),
+            Err(BindError::InvalidBinding(_))
+        ));
+    }
+    let mut expected = direct(&good).unwrap();
+    expected.guards.push(Guard {
+        namespace: STAGE.into(),
+        key: "inputs".into(),
+        expected: Expected::Version(501),
+    });
+    let retry = cache.get_or_load(501, now, |_| Ok(good)).unwrap();
+    let plan = retry.plan(None, clock(deadline - 1)).unwrap();
+    assert_eq!(plan, expected);
+    for row in [&extra, &head] {
+        assert!(plan.guards.contains(&Guard {
+            namespace: QUOTA.into(),
+            key: row.key.clone(),
+            expected: Expected::Version(row.version),
+        }));
+    }
+    assert_eq!(
+        retry.plan(None, clock(deadline)),
+        Err(PublishError::CallerClock)
+    );
+}
