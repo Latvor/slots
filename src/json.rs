@@ -405,6 +405,16 @@ impl fmt::Write for ByteCount<'_> {
     }
 }
 
+/// Escape each Display fragment inside a single JSON string.
+struct Escaped<'a>(&'a mut Writer);
+
+impl fmt::Write for Escaped<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.escape(text);
+        Ok(())
+    }
+}
+
 impl Writer {
     /// Count encoded bytes without growing the output buffer.
     pub(crate) fn measure(write: impl FnOnce(&mut Self)) -> usize {
@@ -511,9 +521,21 @@ impl Writer {
         }
         self.close(']');
     }
+    pub(crate) fn quoted_display(&mut self, value: &impl fmt::Display) {
+        self.punctuation('"');
+        write!(Escaped(self), "{value}").expect("writing a diagnostic cannot fail");
+        self.punctuation('"');
+    }
+
     fn quote(&mut self, text: &str) {
+        self.punctuation('"');
+        self.escape(text);
+        self.punctuation('"');
+    }
+
+    fn escape(&mut self, text: &str) {
         if let Some(n) = &mut self.counted {
-            *n += 2 + text.len();
+            *n += text.len();
             *n += text
                 .bytes()
                 .map(|b| match b {
@@ -524,7 +546,6 @@ impl Writer {
                 .sum::<usize>();
             return;
         }
-        self.out.push('"');
         for c in text.chars() {
             match c {
                 '"' => self.out.push_str("\\\""),
@@ -532,11 +553,13 @@ impl Writer {
                 '\n' => self.out.push_str("\\n"),
                 '\r' => self.out.push_str("\\r"),
                 '\t' => self.out.push_str("\\t"),
-                c if (c as u32) < 0x20 => self.out.push_str(&format!("\\u{:04x}", c as u32)),
+                c if (c as u32) < 0x20 => {
+                    write!(self.out, "\\u{:04x}", c as u32)
+                        .expect("writing to a String cannot fail");
+                }
                 c => self.out.push(c),
             }
         }
-        self.out.push('"');
     }
 }
 

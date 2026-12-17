@@ -741,7 +741,7 @@ impl Snapshot {
         w.open('[');
         for gap in &self.gaps {
             w.item();
-            w.str(&gap.to_string());
+            w.quoted_display(gap);
         }
         w.close(']');
         w.key("quota");
@@ -1273,5 +1273,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn preview_gaps_preserve_diagnostics_and_json_escaping() {
+        let mut stage = integer_stage([0; 20]);
+        let pool = "a\"\\\n\r\t\u{1}\u{1f}\u{e9}\u{1f600}";
+        stage.gaps = vec![
+            Gap::Source(Source::Demand, Coverage::Short),
+            Gap::NoPools,
+            Gap::CapacityUnknown(pool.into()),
+        ];
+        let expected = [
+            "demand coverage is short".to_owned(),
+            "no inference pool was measured".to_owned(),
+            format!("inference pool {pool} capacity is unknown"),
+        ];
+        for (gap, text) in stage.gaps.iter().zip(expected) {
+            assert_eq!(gap.to_string(), text);
+        }
+        // Pin the wire bytes independently of the writer under test.
+        let expected_json = concat!(
+            r#""gaps":["demand coverage is short","no inference pool was measured","#,
+            r#""inference pool a\"\\\n\r\t\u0001\u001f"#,
+            "\u{e9}\u{1f600}",
+            r#" capacity is unknown"],"quota":"#,
+        );
+        let canonical = stage.canonical();
+        assert!(canonical.contains(expected_json), "{canonical}");
+        assert_eq!(stage.canonical_len_with_weekly(None), canonical.len());
     }
 }
