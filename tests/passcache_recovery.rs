@@ -193,3 +193,93 @@ fn clock_regression_and_expiry_require_newer_validated_revision_cut() {
         PublishError::PassReplaced
     );
 }
+
+// An exclusive expiry at or before the acquisition upper bound leaves no usable
+// clock. Rejecting it before insertion keeps this revision open for corrected records.
+#[test]
+fn expired_at_acquisition_allows_corrected_retry_at_the_same_revision() {
+    let acquired = Clock::new(AT_US - 2, AT_US).unwrap();
+    let load = |revision, until| {
+        let mut r = pass_records(revision, AT_US, until);
+        r.clock = acquired;
+        Ok(r)
+    };
+    for advance in [false, true] {
+        for until in [AT_US - 1, AT_US] {
+            let cache = PassCache::new(binding(), "inputs").unwrap();
+            let old = advance.then(|| {
+                cache
+                    .get_or_load(1, acquired, |_| load(1, AT_US + 100))
+                    .unwrap()
+            });
+            assert_eq!(
+                cache
+                    .get_or_load(2, acquired, |_| load(2, until))
+                    .unwrap_err(),
+                BindError::InvalidClock
+            );
+            if let Some(old) = old {
+                assert_eq!(
+                    old.plan(None, acquired).unwrap_err(),
+                    PublishError::PassReplaced
+                );
+                assert_eq!(
+                    cache
+                        .get_or_load(1, acquired, |_| unreachable!())
+                        .unwrap_err(),
+                    BindError::CallerMoved
+                );
+            }
+            let mut loaded = false;
+            let retry = cache.get_or_load(2, acquired, |_| {
+                loaded = true;
+                load(2, AT_US + 1)
+            });
+            assert!(loaded, "corrected loader skipped at expiry {until}");
+            let pass = retry.unwrap();
+            pass.plan(None, acquired).unwrap();
+            let hit = cache
+                .get_or_load(2, clock(AT_US), |_| unreachable!())
+                .unwrap();
+            assert!(Arc::ptr_eq(&pass, &hit));
+            let expired = clock(AT_US + 1);
+            assert_eq!(
+                cache
+                    .get_or_load(2, expired, |_| unreachable!())
+                    .unwrap_err(),
+                BindError::InvalidClock
+            );
+            assert_eq!(
+                pass.plan(None, expired).unwrap_err(),
+                PublishError::CallerClock
+            );
+        }
+    }
+}
+
+// A late first reader cannot dislodge a revision that was usable when acquired.
+#[test]
+fn late_first_lookup_preserves_a_valid_acquisition() {
+    let cache = PassCache::new(binding(), "inputs").unwrap();
+    let late = clock(AT_US + 1);
+    assert_eq!(
+        cache
+            .get_or_load(1, late, |_| Ok(pass_records(1, AT_US, AT_US + 1)))
+            .unwrap_err(),
+        BindError::InvalidClock
+    );
+    assert_eq!(
+        cache
+            .get_or_load(1, clock(AT_US + 2), |_| unreachable!())
+            .unwrap_err(),
+        BindError::InvalidClock
+    );
+    let pass = cache
+        .get_or_load(1, clock(AT_US), |_| unreachable!())
+        .unwrap();
+    pass.plan(None, clock(AT_US)).unwrap();
+    assert_eq!(
+        pass.plan(None, late).unwrap_err(),
+        PublishError::CallerClock
+    );
+}

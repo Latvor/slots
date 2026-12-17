@@ -49,6 +49,11 @@ impl CachedPass {
         latest: Arc<AtomicU64>,
     ) -> Result<Self, BindError> {
         let clock = records.clock;
+        // No clock following acquisition can meet an exclusive expiry at or before
+        // its upper bound. Refuse admission so the same revision stays retryable.
+        if records.valid_until_us <= clock.upper_us() {
+            return Err(BindError::InvalidClock);
+        }
         if records.stage.at != clock.stage_seconds() || records.caller.at != records.stage.at {
             return Err(BindError::InvalidClock);
         }
