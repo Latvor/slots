@@ -88,6 +88,18 @@ impl CachedPass {
         if clock.stage_seconds() > source_fresh_until_s {
             return Err(BindError::InvalidClock);
         }
+        // Receipt::parse reads these versions as counts. A wider store
+        // version is valid for a revision guard but cannot enter the receipt.
+        if stage
+            .versions
+            .values()
+            .chain(std::iter::once(&caller.version))
+            .any(|&v| crate::json::Value::UInt(v).count().is_none())
+        {
+            return Err(BindError::InvalidBinding(
+                "coverage version exceeds receipt range",
+            ));
+        }
         Ok(Self {
             binding: binding.clone(),
             revision: records.revision,

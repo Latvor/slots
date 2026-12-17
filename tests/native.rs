@@ -4561,3 +4561,220 @@ fn late_retry_preserves_corrected_source_evidence_at_the_freshness_limit() {
     }));
     assert_eq!(pass.plan(None, late), Err(PublishError::CallerClock));
 }
+
+// Only coverage versions enter the receipt's count fields. The input
+// revision and committed readback version remain full-width store versions,
+// and stale source evidence keeps its clock refusal ahead of the range check.
+#[test]
+fn unencodable_coverage_versions_leave_the_cache_revision_retryable() {
+    let now = clock(AT_US);
+    let limit = 1_u64 << 53;
+    let b = binding();
+    let expired = coverage_value(
+        Source::Rotation.name(),
+        AT - Source::Rotation.horizon() - 5.0,
+        AT - stage::FRESHNESS_S - 1.0,
+        true,
+        3,
+    );
+    for source in [
+        Some(Source::Quota),
+        Some(Source::Rotation),
+        Some(Source::Demand),
+        None,
+    ] {
+        let records = |revision, version| {
+            let mut r = pass_records(revision);
+            if let Some(s) = source {
+                for cut in [&mut r.stage.before, &mut r.stage.after] {
+                    cut.iter_mut()
+                        .find(|row| row.key == Binding::coverage_key(s))
+                        .unwrap()
+                        .version = version;
+                }
+            } else {
+                r.caller.before.as_mut().unwrap().version = version;
+                r.caller.after.as_mut().unwrap().version = version;
+            }
+            r
+        };
+        let stale = |revision, version| {
+            let mut r = records(revision, version);
+            for cut in [&mut r.stage.before, &mut r.stage.after] {
+                cut.iter_mut()
+                    .find(|row| row.key == Binding::coverage_key(Source::Rotation))
+                    .unwrap()
+                    .value = expired.clone().into_bytes();
+            }
+            r
+        };
+        for revision in [u64::MAX - 1, u64::MAX] {
+            for advance in [false, true] {
+                let cache = PassCache::new(b.clone(), "inputs").unwrap();
+                let old = advance.then(|| {
+                    cache
+                        .get_or_load(501, now, |_| Ok(pass_records(501)))
+                        .unwrap()
+                });
+                for version in [limit + 1, u64::MAX] {
+                    let bad = records(revision, version);
+                    let stage = produce(&b, &bad.stage).unwrap();
+                    let caller = caller_snapshot(&b, &bad.caller).unwrap();
+                    let reason = if source.is_some() {
+                        "receipt source version is invalid"
+                    } else {
+                        "receipt caller version is invalid"
+                    };
+                    assert_eq!(
+                        plan(&b, &stage, &caller, None).unwrap_err(),
+                        PublishError::MalformedReceipt(reason)
+                    );
+                    let late = stale(revision, version);
+                    assert_eq!(
+                        produce(&b, &late.stage).unwrap().coverage[&Source::Rotation],
+                        Coverage::Stale
+                    );
+                    assert_eq!(
+                        cache.get_or_load(revision, now, |_| Ok(late)).unwrap_err(),
+                        BindError::InvalidClock,
+                        "{source:?} {version}"
+                    );
+                    let failed = cache.get_or_load(revision, now, |_| Ok(bad));
+                    assert_eq!(
+                        failed.err(),
+                        Some(BindError::InvalidBinding(
+                            "coverage version exceeds receipt range"
+                        )),
+                        "{source:?} {version}"
+                    );
+                    if let Some(pass) = &old {
+                        assert_eq!(
+                            pass.plan(None, now).unwrap_err(),
+                            PublishError::PassReplaced
+                        );
+                        assert_eq!(
+                            cache.get_or_load(501, now, |_| unreachable!()).unwrap_err(),
+                            BindError::CallerMoved
+                        );
+                    }
+                }
+                let retry = cache
+                    .get_or_load(revision, now, |_| Ok(records(revision, limit)))
+                    .unwrap();
+                let p = retry.plan(None, now).unwrap();
+                let parsed = Receipt::parse(&p.puts[0].value).unwrap();
+                assert_eq!(parsed, p.receipt);
+                assert_eq!(
+                    source.map_or(parsed.caller_version, |s| parsed.sources[&s]),
+                    limit
+                );
+                let (namespace, key) = match source {
+                    Some(s) => (b.namespace(s), Binding::coverage_key(s)),
+                    None => (QUOTA, QUOTA_STATE_COVERAGE_KEY.to_string()),
+                };
+                let tx = p.transaction(None);
+                for (namespace, key, version) in [
+                    (namespace, key.as_str(), limit),
+                    (STAGE, "inputs", revision),
+                ] {
+                    assert!(p.guards.contains(&Guard {
+                        namespace: namespace.into(),
+                        key: key.into(),
+                        expected: Expected::Version(version),
+                    }));
+                    assert!(tx.contains(&format!(
+                        r#"{{"namespace":"{namespace}","key":[{}],"expected":{{"Version":{version}}}}}"#,
+                        key_bytes(key)
+                    )));
+                }
+                // The receipt commits after the revision it guards.
+                if let Some(next) = revision.checked_add(1) {
+                    assert_eq!(
+                        confirm(&p, &[next], &[committed(&p, next)]).unwrap(),
+                        parsed
+                    );
+                }
+                let hit = cache
+                    .get_or_load(revision, now, |_| unreachable!())
+                    .unwrap();
+                assert!(std::sync::Arc::ptr_eq(&retry, &hit));
+            }
+        }
+    }
+}
+
+// Coverage versions enter receipt count fields. Weekly versions, profile
+// state and the cache revision retain their full width across the same retry.
+#[test]
+fn receipt_limit_does_not_narrow_weekly_or_profile_evidence() {
+    let b = binding();
+    let now = clock(AT_US);
+    let limit = 1_u64 << 53;
+    let revision = u64::MAX - 1;
+    let (mut obs, mut head) = weekly_rows("p1", AT_US, AT_US + 500, AT_US + 120);
+    obs.version = limit + 1;
+    head.version = u64::MAX - 3;
+    let records = |version| {
+        let mut r = pass_records(revision);
+        r.stage.pools.truncate(1);
+        r.stage.pools[0].profiles.truncate(1);
+        r.weekly =
+            Some(WeeklySnapshot::bind(&b, now, &[weekly_read("p1", &obs, Some(&head))]).unwrap());
+        r.caller.rows[0].version = u64::MAX - 2;
+        r.caller.before.as_mut().unwrap().version = version;
+        r.caller.after.as_mut().unwrap().version = version;
+        r
+    };
+    let cache = PassCache::new(b.clone(), "inputs").unwrap();
+    assert_eq!(
+        cache
+            .get_or_load(revision, now, |_| Ok(records(limit + 1)))
+            .unwrap_err(),
+        BindError::InvalidBinding("coverage version exceeds receipt range")
+    );
+    let pass = cache
+        .get_or_load(revision, now, |_| Ok(records(limit)))
+        .unwrap();
+    assert_eq!(pass.caller.profiles["p1"].version, u64::MAX - 2);
+    let prior = planned(AT - 60.0, None).unwrap();
+    let wide = committed(&prior, limit + 1);
+    assert_eq!(
+        pass.plan(Some(&wide), now).unwrap_err(),
+        PublishError::MalformedReceipt("receipt previous version is invalid")
+    );
+    let hit = cache
+        .get_or_load(revision, now, |_| unreachable!())
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&pass, &hit));
+    let plan = hit.plan(Some(&committed(&prior, limit)), now).unwrap();
+    let parsed = Receipt::parse(&plan.puts[0].value).unwrap();
+    assert_eq!(
+        (parsed.previous, parsed.caller_version),
+        (Some(limit), limit)
+    );
+    assert!(
+        parsed
+            .stage
+            .contains(&format!(r#""observation_version":{},"#, obs.version))
+    );
+    assert!(
+        parsed
+            .stage
+            .contains(&format!(r#""head_version":{},"#, head.version))
+    );
+    for (ns, key, version) in [
+        (QUOTA, obs.key.as_str(), obs.version),
+        (QUOTA, head.key.as_str(), head.version),
+        (STAGE, "inputs", revision),
+    ] {
+        assert!(plan.guards.contains(&Guard {
+            namespace: ns.into(),
+            key: key.into(),
+            expected: Expected::Version(version),
+        }));
+    }
+    assert_eq!(
+        confirm(&plan, &[u64::MAX], &[committed(&plan, u64::MAX)]).unwrap(),
+        parsed
+    );
+}
