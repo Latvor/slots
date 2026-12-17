@@ -406,8 +406,7 @@ impl fmt::Write for ByteCount<'_> {
 }
 
 impl Writer {
-    /// Count quoted values and raw fragments without copying their contents.
-    /// Numbers contribute their decimal lengths without storing their digits.
+    /// Count encoded bytes without growing the output buffer.
     pub(crate) fn measure(write: impl FnOnce(&mut Self)) -> usize {
         let mut w = Self {
             counted: Some(0),
@@ -417,18 +416,25 @@ impl Writer {
         w.out.len() + w.counted.unwrap()
     }
 
+    fn punctuation(&mut self, c: char) {
+        if let Some(n) = &mut self.counted {
+            *n += c.len_utf8();
+        } else {
+            self.out.push(c);
+        }
+    }
     fn sep(&mut self) {
         if !self.fresh {
-            self.out.push(',');
+            self.punctuation(',');
         }
         self.fresh = false;
     }
     pub(crate) fn open(&mut self, c: char) {
-        self.out.push(c);
+        self.punctuation(c);
         self.fresh = true;
     }
     pub(crate) fn close(&mut self, c: char) {
-        self.out.push(c);
+        self.punctuation(c);
         self.fresh = false;
     }
     pub(crate) fn item(&mut self) {
@@ -437,7 +443,7 @@ impl Writer {
     pub(crate) fn key(&mut self, key: &str) {
         self.sep();
         self.quote(key);
-        self.out.push(':');
+        self.punctuation(':');
     }
     pub(crate) fn raw(&mut self, text: &str) {
         if let Some(n) = &mut self.counted {
@@ -477,7 +483,7 @@ impl Writer {
         }
     }
     pub(crate) fn bool(&mut self, value: bool) {
-        self.out.push_str(if value { "true" } else { "false" });
+        self.raw(if value { "true" } else { "false" });
     }
     pub(crate) fn str(&mut self, text: &str) {
         self.quote(text);
@@ -485,7 +491,7 @@ impl Writer {
     pub(crate) fn opt_str(&mut self, text: Option<&str>) {
         match text {
             Some(t) => self.quote(t),
-            None => self.out.push_str("null"),
+            None => self.raw("null"),
         }
     }
     pub(crate) fn strs(&mut self, values: &[String]) {
@@ -778,15 +784,38 @@ mod tests {
             };
             let mut w = Writer::default();
             write(&mut w);
-            // Measuring keeps punctuation but never copies a
-            // quoted value, number or raw fragment.
-            let mut kept = String::new();
             let n = Writer::measure(|m| {
                 write(m);
-                kept = m.out.clone();
+                assert_eq!(m.out.capacity(), 0, "{c:?}");
             });
             assert_eq!(n, w.out.len(), "{c:?}");
-            assert_eq!(kept, "{:,:,:[,,false,null,,[,],[,]]}", "{c:?}");
         }
+    }
+
+    #[test]
+    fn measure_nested_empty_containers_and_literals() {
+        let write = |w: &mut Writer| {
+            w.open('[');
+            w.item();
+            w.open('{');
+            w.close('}');
+            w.item();
+            w.strs(&[]);
+            w.item();
+            w.bool(true);
+            w.item();
+            w.bool(false);
+            w.item();
+            w.opt_str(None);
+            w.close(']');
+        };
+        let mut rendered = Writer::default();
+        write(&mut rendered);
+        assert_eq!(rendered.out, "[{},[],true,false,null]");
+        let len = Writer::measure(|w| {
+            write(w);
+            assert_eq!(w.out.capacity(), 0);
+        });
+        assert_eq!(len, rendered.out.len());
     }
 }
