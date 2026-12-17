@@ -1081,18 +1081,15 @@ mod tests {
                     text.len(),
                     "{text}"
                 );
-                // Measurement retains punctuation, floats and nulls. It counts
-                // integers, quoted values and raw fragments without copying them.
+                // Measurement retains punctuation and nulls. It counts
+                // numbers, quoted values and raw fragments without copying them.
                 let mut kept = String::new();
                 let n = Writer::measure(|w| {
                     s.write_canonical(w, evidence);
                     kept = w.out.clone();
                 });
                 assert_eq!(n, text.len(), "{text}");
-                assert!(
-                    kept.bytes().all(|b| b"{}[],:-.0123456789nul".contains(&b)),
-                    "{kept}"
-                );
+                assert!(kept.bytes().all(|b| b"{}[],:nul".contains(&b)), "{kept}");
             }
         }
     }

@@ -8,6 +8,7 @@
 //! writer emits compact, deterministic text.
 
 use std::collections::BTreeMap;
+use std::fmt::{self, Write};
 
 /// Deepest nesting the reader accepts.
 pub(crate) const MAX_DEPTH: usize = 64;
@@ -392,9 +393,19 @@ pub(crate) struct Writer {
     pub(crate) integer_trace: Option<Vec<u64>>,
 }
 
+/// Count the exact UTF-8 fragments emitted by Display, including signs and zeros.
+struct ByteCount<'a>(&'a mut usize);
+
+impl fmt::Write for ByteCount<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        *self.0 += text.len();
+        Ok(())
+    }
+}
+
 impl Writer {
     /// Count quoted values and raw fragments without copying their contents.
-    /// Punctuation and floating point numbers still use the normal writer.
+    /// Numbers contribute their decimal lengths without storing their digits.
     pub(crate) fn measure(write: impl FnOnce(&mut Self)) -> usize {
         let mut w = Self {
             counted: Some(0),
@@ -435,7 +446,18 @@ impl Writer {
     }
     pub(crate) fn num(&mut self, value: f64) {
         // Inputs are validated finite; Display is the shortest round-trip form.
-        self.out.push_str(&format!("{}", zero(value)));
+        if let Some(n) = &mut self.counted {
+            // Whole seconds and capacities in the exact integer range have
+            // the same decimal width as their unsigned representation.
+            let whole = value as u64;
+            if whole <= (1_u64 << 53) && whole as f64 == value {
+                *n += whole.max(1).ilog10() as usize + 1;
+            } else {
+                write!(ByteCount(n), "{}", zero(value)).expect("byte counting cannot fail");
+            }
+        } else {
+            write!(self.out, "{}", zero(value)).expect("writing to a String cannot fail");
+        }
     }
     pub(crate) fn int(&mut self, value: u64) {
         #[cfg(test)]
@@ -638,6 +660,43 @@ mod tests {
     }
 
     #[test]
+    fn measured_floats_match_display_without_retaining_digits() {
+        let check = |v: f64| {
+            let expected = if v == 0.0 { "0".into() } else { v.to_string() };
+            let mut writer = Writer::default();
+            writer.num(v);
+            assert_eq!(writer.out, expected);
+            let len = Writer::measure(|w| {
+                w.num(v);
+                assert!(w.out.is_empty());
+            });
+            assert_eq!(len, expected.len(), "{v:?}");
+        };
+        for v in [0.0, 0.1, 1.5, f64::MIN_POSITIVE, f64::MAX] {
+            check(v);
+            check(-v);
+        }
+        // Adjacent values straddle every binary exponent transition.
+        for exponent in 1..2047_u64 {
+            let bits = exponent << 52;
+            for raw in [bits - 1, bits, bits + 1] {
+                let v = f64::from_bits(raw);
+                check(v);
+                check(-v);
+            }
+        }
+        for exponent in 0..=16 {
+            let bits = (10_u64.pow(exponent) as f64).to_bits();
+            for raw in [bits - 1, bits, bits + 1] {
+                check(f64::from_bits(raw));
+                check(-f64::from_bits(raw));
+            }
+        }
+        check(f64::from_bits(1));
+        check(-f64::from_bits(1));
+    }
+
+    #[test]
     fn integer_measurement_tracks_decimal_width_changes() {
         let check = |v: u64| {
             assert_eq!(Writer::measure(|w| w.int(v)), v.to_string().len(), "{v}");
@@ -684,15 +743,15 @@ mod tests {
             };
             let mut w = Writer::default();
             write(&mut w);
-            // Measuring keeps punctuation and floats but never copies a
-            // quoted value, integer or raw fragment.
+            // Measuring keeps punctuation but never copies a
+            // quoted value, number or raw fragment.
             let mut kept = String::new();
             let n = Writer::measure(|m| {
                 write(m);
                 kept = m.out.clone();
             });
             assert_eq!(n, w.out.len(), "{c:?}");
-            assert_eq!(kept, "{:,:,:[-0.25,,false,null,,[,],[,]]}", "{c:?}");
+            assert_eq!(kept, "{:,:,:[,,false,null,,[,],[,]]}", "{c:?}");
         }
     }
 }
