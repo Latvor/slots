@@ -283,3 +283,110 @@ fn late_first_lookup_preserves_a_valid_acquisition() {
         PublishError::CallerClock
     );
 }
+
+// Source coverage includes its final instant, unlike the exclusive host expiry.
+// Coverage already stale at acquisition can never serve a following clock, so
+// the revision must stay open for corrected evidence at the same version.
+fn check_stale_source_at_acquisition(source: Source) {
+    let acquired = Clock::new(AT_US - 2, AT_US).unwrap();
+    let late = clock(AT_US + 1);
+    let key = Binding::coverage_key(source);
+    let records = |until_us, version| {
+        let mut r = pass_records(2, AT_US, AT_US + 100);
+        r.clock = acquired;
+        let marker = r.stage.before.iter_mut().find(|m| m.key == key).unwrap();
+        let since = r.stage.at - source.horizon() - 5.0;
+        let until = clock(until_us).stage_seconds();
+        let value = format!(
+            r#"{{"complete":true,"protocol":"native-source-window/v1","rows":0,"since":{since},"source":"{}","until":{until}}}"#,
+            source.name()
+        );
+        marker.value = value.into_bytes();
+        marker.version = version;
+        r.stage.after = r.stage.before.clone();
+        Ok(r)
+    };
+    let limit = AT_US - 60_000_000;
+    for advance in [false, true] {
+        let cache = PassCache::new(binding(), "inputs").unwrap();
+        let old = advance.then(|| {
+            cache
+                .get_or_load(1, clock(AT_US), |_| Ok(pass_records(1, AT_US, AT_US + 100)))
+                .unwrap()
+        });
+        assert_eq!(
+            cache
+                .get_or_load(2, acquired, |_| records(limit - 1, 601))
+                .unwrap_err(),
+            BindError::InvalidClock
+        );
+        if let Some(old) = old {
+            assert_eq!(
+                old.plan(None, clock(AT_US)).unwrap_err(),
+                PublishError::PassReplaced
+            );
+            assert_eq!(
+                cache
+                    .get_or_load(1, clock(AT_US), |_| unreachable!())
+                    .unwrap_err(),
+                BindError::CallerMoved
+            );
+        }
+        let mut loaded = false;
+        let retry = cache.get_or_load(2, acquired, |_| {
+            loaded = true;
+            records(limit, 602)
+        });
+        assert!(loaded, "stale {source:?} blocked the corrected loader");
+        let pass = retry.unwrap();
+        let plan = pass.plan(None, acquired).unwrap();
+        assert_eq!(plan.receipt.sources[&source], 602);
+        let hit = cache
+            .get_or_load(2, clock(AT_US), |_| unreachable!())
+            .unwrap();
+        assert!(Arc::ptr_eq(&pass, &hit));
+        assert_eq!(
+            cache.get_or_load(2, late, |_| unreachable!()).unwrap_err(),
+            BindError::InvalidClock
+        );
+        assert_eq!(
+            pass.plan(None, late).unwrap_err(),
+            PublishError::CallerClock
+        );
+        let kept = cache
+            .get_or_load(2, clock(AT_US), |_| unreachable!())
+            .unwrap();
+        assert!(Arc::ptr_eq(&pass, &kept));
+    }
+
+    // A late first reader still retains coverage that was fresh when acquired.
+    let cache = PassCache::new(binding(), "inputs").unwrap();
+    assert_eq!(
+        cache
+            .get_or_load(2, late, |_| records(limit, 603))
+            .unwrap_err(),
+        BindError::InvalidClock
+    );
+    let pass = cache.get_or_load(2, acquired, |_| unreachable!()).unwrap();
+    let plan = pass.plan(None, acquired).unwrap();
+    assert_eq!(plan.receipt.sources[&source], 603);
+    assert_eq!(
+        pass.plan(None, late).unwrap_err(),
+        PublishError::CallerClock
+    );
+}
+
+#[test]
+fn stale_quota_at_acquisition_allows_corrected_retry() {
+    check_stale_source_at_acquisition(Source::Quota);
+}
+
+#[test]
+fn stale_rotation_at_acquisition_allows_corrected_retry() {
+    check_stale_source_at_acquisition(Source::Rotation);
+}
+
+#[test]
+fn stale_demand_at_acquisition_allows_corrected_retry() {
+    check_stale_source_at_acquisition(Source::Demand);
+}

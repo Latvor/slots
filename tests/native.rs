@@ -4498,3 +4498,66 @@ fn cached_weekly_retry_preserves_caller_bound_extra_evidence() {
         Err(PublishError::CallerClock)
     );
 }
+
+// Both lookups refuse, but only the first acquisition was unusable.
+// The second reader is late for a valid cut at the inclusive source limit.
+#[test]
+fn late_retry_preserves_corrected_source_evidence_at_the_freshness_limit() {
+    let b = binding();
+    let acquired = Clock::new(AT_US - 2, AT_US).unwrap();
+    let late = Clock::new(AT_US, AT_US + 1).unwrap();
+    let source = Source::Rotation;
+    let until = AT_US - 60_000_000;
+    let records = |end, version| {
+        let mut r = pass_records(501);
+        r.clock = acquired;
+        let row = Record::new(
+            ROTATION,
+            &Binding::coverage_key(source),
+            coverage_value(
+                source.name(),
+                AT - source.horizon() - 5.0,
+                clock(end).stage_seconds(),
+                true,
+                3,
+            ),
+            version,
+        );
+        for cut in [&mut r.stage.before, &mut r.stage.after] {
+            *cut.iter_mut().find(|x| x.namespace == ROTATION).unwrap() = row.clone();
+        }
+        r
+    };
+    let cache = PassCache::new(b.clone(), "inputs").unwrap();
+    let v = (1_u64 << 53) - 1;
+    let stale = records(until - 1, v);
+    assert_eq!(
+        produce(&b, &stale.stage).unwrap().coverage[&source],
+        Coverage::Stale
+    );
+    assert_eq!(
+        cache.get_or_load(501, acquired, |_| Ok(stale)).unwrap_err(),
+        BindError::InvalidClock
+    );
+    let mut loaded = false;
+    let retry = cache.get_or_load(501, late, |_| {
+        loaded = true;
+        Ok(records(until, v + 1))
+    });
+    assert!(loaded, "stale acquisition blocked the corrected loader");
+    assert_eq!(retry.unwrap_err(), BindError::InvalidClock);
+    let pass = cache
+        .get_or_load(501, acquired, |_| unreachable!())
+        .unwrap();
+    assert_eq!(pass.stage.coverage[&source], Coverage::Covered);
+    let plan = pass.plan(None, acquired).unwrap();
+    let receipt = confirm(&plan, &[502], &[committed(&plan, 502)]).unwrap();
+    assert_eq!(Receipt::parse(&plan.puts[0].value).unwrap(), receipt);
+    assert_eq!(receipt.sources[&source], v + 1);
+    assert!(plan.guards.contains(&Guard {
+        namespace: ROTATION.into(),
+        key: Binding::coverage_key(source),
+        expected: Expected::Version(v + 1),
+    }));
+    assert_eq!(pass.plan(None, late), Err(PublishError::CallerClock));
+}

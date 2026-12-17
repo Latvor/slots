@@ -82,6 +82,12 @@ impl CachedPass {
         {
             return Err(BindError::InvalidBinding("unbound weekly profile"));
         }
+        // Source freshness is inclusive, but no clock following acquisition can
+        // recover coverage already stale at it. Refuse admission so the same
+        // revision stays retryable with corrected evidence.
+        if clock.stage_seconds() > source_fresh_until_s {
+            return Err(BindError::InvalidClock);
+        }
         Ok(Self {
             binding: binding.clone(),
             revision: records.revision,
