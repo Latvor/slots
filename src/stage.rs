@@ -1258,19 +1258,27 @@ mod tests {
         }
     }
 
-    // Text and measured lengths cannot tell `Writer::int` from a decimal
-    // string, so the canonical writer's own source keeps all nine unsigned
-    // sites on the integer writer and formats no temporary integer text.
+    // Raw decimal fragments produce identical bytes but bypass integer sizing.
+    // Observe the ordered values on both paths, including the optional cap.
     #[test]
-    fn canonical_writer_formats_no_decimal_strings() {
-        let source = include_str!("stage.rs");
-        let body = &source[source.find("fn write_canonical(").unwrap()..];
-        let body = &body[..body.find("fn digest(").unwrap()];
-        assert_eq!(body.matches("w.int(").count(), 9, "{body}");
-        assert_eq!(body.matches("to_string(").count(), 1, "{body}");
-        assert!(body.contains("w.str(&gap.to_string());"), "{body}");
-        for fallback in ["format!", "write!", "w.raw(&"] {
-            assert!(!body.contains(fallback), "{fallback} in {body}");
+    fn canonical_writer_uses_integer_path_for_all_unsigned_fields() {
+        let edges = decimal_edges();
+        for round in 0..edges.len() {
+            let values = std::array::from_fn(|i| edges[(round + i) % edges.len()]);
+            let stage = integer_stage(values);
+            let check = |w: &mut Writer, weekly: Option<&str>| {
+                w.integer_trace = Some(Vec::new());
+                stage.write_canonical(w, weekly);
+                assert_eq!(w.integer_trace.as_deref(), Some(values.as_slice()));
+            };
+            for weekly in [None, Some(r#"{"override_active":false}"#)] {
+                check(&mut Writer::default(), weekly);
+                Writer::measure(|w| check(w, weekly));
+                if weekly.is_some() {
+                    // Cache admission counts the payload separately.
+                    Writer::measure(|w| check(w, Some("")));
+                }
+            }
         }
     }
 }

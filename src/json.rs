@@ -388,6 +388,8 @@ pub(crate) struct Writer {
     pub(crate) out: String,
     fresh: bool,
     counted: Option<usize>,
+    #[cfg(test)]
+    pub(crate) integer_trace: Option<Vec<u64>>,
 }
 
 impl Writer {
@@ -436,6 +438,10 @@ impl Writer {
         self.out.push_str(&format!("{}", zero(value)));
     }
     pub(crate) fn int(&mut self, value: u64) {
+        #[cfg(test)]
+        if let Some(trace) = &mut self.integer_trace {
+            trace.push(value);
+        }
         if let Some(n) = &mut self.counted {
             *n += value.max(1).ilog10() as usize + 1;
         } else {
