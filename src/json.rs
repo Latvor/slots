@@ -479,7 +479,7 @@ impl Writer {
         if let Some(n) = &mut self.counted {
             *n += value.max(1).ilog10() as usize + 1;
         } else {
-            self.out.push_str(&value.to_string());
+            write!(self.out, "{value}").expect("writing to a String cannot fail");
         }
     }
     pub(crate) fn bool(&mut self, value: bool) {
@@ -740,7 +740,11 @@ mod tests {
     #[test]
     fn integer_measurement_tracks_decimal_width_changes() {
         let check = |v: u64| {
-            assert_eq!(Writer::measure(|w| w.int(v)), v.to_string().len(), "{v}");
+            let expected = v.to_string();
+            let mut writer = Writer::default();
+            writer.int(v);
+            assert_eq!(writer.out, expected);
+            assert_eq!(Writer::measure(|w| w.int(v)), expected.len(), "{v}");
         };
         for exponent in 0..=19 {
             let power = 10_u64.pow(exponent);
