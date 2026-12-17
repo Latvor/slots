@@ -387,9 +387,21 @@ pub(crate) fn zero(value: f64) -> f64 {
 pub(crate) struct Writer {
     pub(crate) out: String,
     fresh: bool,
+    counted: Option<usize>,
 }
 
 impl Writer {
+    /// Count quoted values and raw fragments without copying their contents.
+    /// Structural punctuation and numbers still use the normal writer.
+    pub(crate) fn measure(write: impl FnOnce(&mut Self)) -> usize {
+        let mut w = Self {
+            counted: Some(0),
+            ..Self::default()
+        };
+        write(&mut w);
+        w.out.len() + w.counted.unwrap()
+    }
+
     fn sep(&mut self) {
         if !self.fresh {
             self.out.push(',');
@@ -413,7 +425,11 @@ impl Writer {
         self.out.push(':');
     }
     pub(crate) fn raw(&mut self, text: &str) {
-        self.out.push_str(text);
+        if let Some(n) = &mut self.counted {
+            *n += text.len();
+        } else {
+            self.out.push_str(text);
+        }
     }
     pub(crate) fn num(&mut self, value: f64) {
         // Inputs are validated finite; Display is the shortest round-trip form.
@@ -452,6 +468,18 @@ impl Writer {
         self.close(']');
     }
     fn quote(&mut self, text: &str) {
+        if let Some(n) = &mut self.counted {
+            *n += 2 + text.len();
+            *n += text
+                .bytes()
+                .map(|b| match b {
+                    b'"' | b'\\' | b'\n' | b'\r' | b'\t' => 1,
+                    0..=31 => 5,
+                    _ => 0,
+                })
+                .sum::<usize>();
+            return;
+        }
         self.out.push('"');
         for c in text.chars() {
             match c {
@@ -597,5 +625,53 @@ mod tests {
         w.bytes(b"hi");
         w.close(']');
         assert_eq!(w.out, r#"["a\"b\\c\n\u0001",0,[104,105]]"#);
+    }
+
+    #[test]
+    fn measured_json_matches_written_bytes_for_all_escapes_and_utf8() {
+        let mut text: String = (0..=127).map(char::from).collect();
+        text.push_str("\u{e9}\u{20ac}\u{1f600}");
+        for c in text.chars() {
+            let value = c.to_string();
+            let write = |w: &mut Writer| {
+                w.open('{');
+                w.key(&value);
+                w.str(&text);
+                w.key("");
+                w.raw("[true,null]");
+                w.key("n");
+                w.open('[');
+                w.item();
+                w.num(-0.25);
+                w.item();
+                w.int(u64::MAX);
+                w.item();
+                w.bool(false);
+                w.item();
+                w.opt_str(None);
+                w.item();
+                w.opt_str(Some(&value));
+                w.item();
+                w.strs(&[value.clone(), text.clone()]);
+                w.item();
+                w.bytes(b"\x00\xff");
+                w.close(']');
+                w.close('}');
+            };
+            let mut w = Writer::default();
+            write(&mut w);
+            // Measuring keeps punctuation and numbers but never copies a
+            // quoted value or raw fragment.
+            let mut kept = String::new();
+            let n = Writer::measure(|m| {
+                write(m);
+                kept = m.out.clone();
+            });
+            assert_eq!(n, w.out.len(), "{c:?}");
+            assert_eq!(
+                kept, "{:,:,:[-0.25,18446744073709551615,false,null,,[,],[0,255]]}",
+                "{c:?}"
+            );
+        }
     }
 }

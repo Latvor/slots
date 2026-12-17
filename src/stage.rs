@@ -706,6 +706,15 @@ impl Snapshot {
 
     pub(crate) fn canonical_with_weekly(&self, weekly: Option<&str>) -> String {
         let mut w = Writer::default();
+        self.write_canonical(&mut w, weekly);
+        w.out
+    }
+
+    pub(crate) fn canonical_len_with_weekly(&self, weekly: Option<&str>) -> usize {
+        Writer::measure(|w| self.write_canonical(w, weekly))
+    }
+
+    fn write_canonical(&self, w: &mut Writer, weekly: Option<&str>) {
         w.open('{');
         w.key("at");
         w.num(self.at);
@@ -868,7 +877,6 @@ impl Snapshot {
             w.raw(evidence);
         }
         w.close('}');
-        w.out
     }
 
     /// FNV-1a 64-bit digest of [`Snapshot::canonical`], for cheap parity checks.
@@ -963,5 +971,113 @@ mod tests {
     #[test]
     fn instance_keys_normalize_separators_and_case() {
         assert_eq!(instance_key(r"D:\Work\Alpha"), "d:/work/alpha");
+    }
+
+    #[test]
+    fn measured_stage_length_matches_canonical_bytes_without_copying_payloads() {
+        let name = "\u{e9}\"\\\n\u{1}\u{7f}\u{1f600}";
+        let mut s = Snapshot {
+            at: -0.0,
+            coverage: BTreeMap::from([
+                (Source::Quota, Coverage::Covered),
+                (Source::Rotation, Coverage::Stale),
+            ]),
+            versions: BTreeMap::from([(Source::Quota, 7), (Source::Demand, u64::MAX)]),
+            quota: vec![
+                QuotaEvent {
+                    at: 1.5,
+                    kind: QuotaKind::Choose,
+                    profile: Some(name.into()),
+                },
+                QuotaEvent {
+                    at: 2.0,
+                    kind: QuotaKind::ChooseWait,
+                    profile: None,
+                },
+            ],
+            rotation: vec![RotationEvent {
+                at: 3.25,
+                kind: RotationKind::RotationHeld,
+                subject: None,
+            }],
+            demand: BTreeMap::from([(
+                name.into(),
+                DemandRow {
+                    at: 4.0,
+                    instance: name.into(),
+                    running: 1,
+                    could_use: 2,
+                    waiting: true,
+                    max_acting: None,
+                },
+            )]),
+            pools: vec![
+                PoolStage {
+                    name: name.into(),
+                    profiles: vec![name.into(), String::new()],
+                    measure: Measure::Measured {
+                        capacity: 8.0,
+                        usage: 2.5,
+                        free: 5.5,
+                        draining: false,
+                    },
+                    rotation_requests: 3,
+                    closed: vec![name.into()],
+                    opened: Vec::new(),
+                },
+                PoolStage {
+                    name: "\t".into(),
+                    profiles: Vec::new(),
+                    measure: Measure::Unknown,
+                    rotation_requests: 0,
+                    closed: Vec::new(),
+                    opened: Vec::new(),
+                },
+            ],
+            quota_counts: QuotaCounts {
+                choices: 1,
+                waits: 1,
+                ..QuotaCounts::default()
+            },
+            rotation_counts: RotationCounts {
+                holds: BTreeMap::from([(
+                    name.into(),
+                    Hold {
+                        n: 1,
+                        first: 3.25,
+                        last: 3.25,
+                    },
+                )]),
+                ..RotationCounts::default()
+            },
+            dropped: 5,
+            gaps: vec![
+                Gap::Source(Source::Rotation, Coverage::Stale),
+                Gap::CapacityUnknown(name.into()),
+            ],
+        };
+        let weekly = "{\"profile\":\"\u{e9}\\\"\\u0001\",\"override_active\":true}";
+        for complete in [false, true] {
+            if complete {
+                s.gaps.clear();
+            }
+            for evidence in [None, Some(weekly)] {
+                let text = s.canonical_with_weekly(evidence);
+                assert_eq!(s.is_complete(), complete);
+                assert_eq!(s.canonical_len_with_weekly(evidence), text.len(), "{text}");
+                // The shared traversal keeps punctuation, numbers and absent
+                // strings; every quoted value and raw fragment is only counted.
+                let mut kept = String::new();
+                let n = Writer::measure(|w| {
+                    s.write_canonical(w, evidence);
+                    kept = w.out.clone();
+                });
+                assert_eq!(n, text.len(), "{text}");
+                assert!(
+                    kept.bytes().all(|b| b"{}[],:-.0123456789nul".contains(&b)),
+                    "{kept}"
+                );
+            }
+        }
     }
 }
