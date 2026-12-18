@@ -1,4 +1,4 @@
-// Controls for the native Membus v2 record binding. Every record is supplied in
+// Controls for the native bus v2 record binding. Every record is supplied in
 // memory exactly as a host would read it; no store, bus, file, process or clock
 // is opened. Namespaces, owners, profiles and instances are fixture strings.
 use slots_allocator::cache::{PassCache, PassRecords};
@@ -118,7 +118,7 @@ fn publisher_projection_keys() {
 #[test]
 fn demand_cap_is_decoded_before_projection() {
     let base = acquisition();
-    let key = demand_key("d:/work/alpha");
+    let key = demand_key("site/aa");
     for (value, expected) in [
         (None, None),
         (Some("null"), None),
@@ -144,7 +144,7 @@ fn demand_cap_is_decoded_before_projection() {
             let demand = input
                 .demand
                 .iter()
-                .find(|d| d.instance == "d:/work/alpha")
+                .find(|d| d.instance == "site/aa")
                 .unwrap();
             assert_eq!(demand.max_acting, expected);
         }
@@ -185,8 +185,8 @@ fn acquisition_at(at: f64) -> Acquisition {
             rotation_row(at - 100.0, 100, "rotate", Some("h1")),
             rotation_row(at - 200.0, 200, "rotation-held", Some("h3")),
             rotation_row(at - 300.0, 300, "rotate-failed", None),
-            demand_row(at - 10.0, "d:/work/alpha", 2, 5, false),
-            demand_row(at - 20.0, "d:/work/beta", 1, 3, true),
+            demand_row(at - 10.0, "site/aa", 2, 5, false),
+            demand_row(at - 20.0, "site/bb", 1, 3, true),
         ],
         after: covered,
         pools: pools(),
@@ -238,8 +238,8 @@ fn bind_err(acq: &Acquisition) -> BindError {
 #[test]
 fn record_keys_follow_the_owner_derivation() {
     assert_eq!(
-        demand_key(r"D:\Work\Alpha"),
-        "demand/d1bb25959dec6eec7c726c102bf56b2bb8c4be6dee74624616117d0da40ed423"
+        demand_key(r"Site\Aa"),
+        "demand/434a66c1d7e9a5fcfbfbef85cc0d7c63893b4ca98c7ee29c3dbe3e965ff601a9"
     );
     let key = event_key(1.2345, 7, b"");
     assert_eq!(
@@ -266,7 +266,7 @@ fn native_records_bind_to_the_same_stage_as_direct_input() {
     let beta = input
         .demand
         .iter()
-        .find(|d| d.instance == "d:/work/beta")
+        .find(|d| d.instance == "site/bb")
         .unwrap();
     assert!(beta.waiting);
     assert_eq!(beta.wanted(), 3);
@@ -484,11 +484,11 @@ fn rows_rekeyed_or_renamed_from_their_owner_refuse() {
 
     // Demand key not derived from the instance, or an unnormalized instance.
     let mut acq = acquisition();
-    acq.rows[7].key = demand_key("d:/work/gamma");
+    acq.rows[7].key = demand_key("site/cc");
     assert!(matches!(bind_err(&acq), BindError::KeyMismatch { .. }));
     let mut acq = acquisition();
-    let mut upper = demand_row(AT - 10.0, "D:/Work/Alpha", 2, 5, false);
-    upper.key = demand_key("d:/work/alpha");
+    let mut upper = demand_row(AT - 10.0, "Site/Aa", 2, 5, false);
+    upper.key = demand_key("site/aa");
     acq.rows[7] = upper;
     assert!(matches!(bind_err(&acq), BindError::KeyMismatch { .. }));
 
@@ -514,7 +514,7 @@ fn demand_prefix_must_hold_exactly_the_attested_rows() {
     );
     let mut acq = acquisition();
     acq.rows
-        .push(demand_row(AT - 5.0, "d:/work/gamma", 0, 1, false));
+        .push(demand_row(AT - 5.0, "site/cc", 0, 1, false));
     assert!(matches!(bind_err(&acq), BindError::RowCount { .. }));
 }
 
@@ -1898,9 +1898,9 @@ fn native_demand_fields(
     let row = acq
         .rows
         .iter_mut()
-        .find(|r| r.key == demand_key("d:/work/alpha"))
+        .find(|r| r.key == demand_key("site/aa"))
         .unwrap();
-    let mut json = format!(r#"{{"at":{},"instance":"d:/work/alpha""#, AT - 10.0);
+    let mut json = format!(r#"{{"at":{},"instance":"site/aa""#, AT - 10.0);
     for (field, value) in [
         ("phase_waiting", phase),
         ("wake_pending", wake),
@@ -1926,7 +1926,7 @@ fn native_demand_selects_could_use_when_either_flag_is_true() {
             let row = input
                 .demand
                 .iter()
-                .find(|r| r.instance == "d:/work/alpha")
+                .find(|r| r.instance == "site/aa")
                 .unwrap();
             let waiting = [phase, wake].contains(&Some("true"));
             assert_eq!(
@@ -1947,7 +1947,7 @@ fn native_demand_checks_both_flags_even_with_a_true_peer() {
                 assert_eq!(
                     bind_err(&acq),
                     BindError::Malformed {
-                        key: demand_key("d:/work/alpha"),
+                        key: demand_key("site/aa"),
                         reason: "demand flag is not boolean"
                     },
                     "phase={phase:?} wake={wake:?}"
@@ -1973,7 +1973,7 @@ fn native_demand_requires_both_counts_and_preserves_zero() {
                 assert_eq!(
                     bind_err(&acq),
                     BindError::Malformed {
-                        key: demand_key("d:/work/alpha"),
+                        key: demand_key("site/aa"),
                         reason: "demand quantity is not a count"
                     },
                     "phase={phase:?} running={running:?} could_use={available:?}"
@@ -1991,7 +1991,7 @@ fn native_demand_requires_both_counts_and_preserves_zero() {
             let row = input
                 .demand
                 .iter()
-                .find(|r| r.instance == "d:/work/alpha")
+                .find(|r| r.instance == "site/aa")
                 .unwrap();
             assert_eq!((row.running, row.could_use), (running, available));
             assert_eq!(row.wanted(), if row.waiting { available } else { running });
@@ -2056,7 +2056,7 @@ fn native_demand_counts(
     let row = acq
         .rows
         .iter_mut()
-        .find(|r| r.key == demand_key("d:/work/alpha"))
+        .find(|r| r.key == demand_key("site/aa"))
         .unwrap();
     *row = change(row, "}", &format!(r#","max_acting":{max_acting}}}"#));
     acq
@@ -2086,7 +2086,7 @@ fn native_demand_refuses_tokens_rounded_onto_counts() {
                 assert_eq!(
                     bind_err(&acq),
                     BindError::Malformed {
-                        key: demand_key("d:/work/alpha"),
+                        key: demand_key("site/aa"),
                         reason
                     },
                     "{running} {could_use} {max_acting} waiting={waiting}"
@@ -2128,7 +2128,7 @@ fn native_demand_binds_integer_spellings_like_integer_tokens() {
                 let row = input
                     .demand
                     .iter()
-                    .find(|r| r.instance == "d:/work/alpha")
+                    .find(|r| r.instance == "site/aa")
                     .unwrap();
                 assert_eq!(
                     (row.running, row.could_use, row.max_acting),
@@ -2150,7 +2150,7 @@ fn native_demand_binds_integer_spellings_like_integer_tokens() {
     let row = rounded_time
         .rows
         .iter_mut()
-        .find(|r| r.key == demand_key("d:/work/alpha"))
+        .find(|r| r.key == demand_key("site/aa"))
         .unwrap();
     let at = format!(r#""at":{}"#, AT - 10.0);
     *row = change(row, &at, &format!("{at}.00000000000000001"));
@@ -2325,9 +2325,9 @@ fn coverage_rows_require_exact_counts() {
 #[test]
 fn direct_same_count_demand_replacement_is_fenced_by_coverage() {
     let b = binding();
-    let alpha = "d:/work/alpha";
+    let alpha = "site/aa";
     for advance in [false, true] {
-        let gamma = "d:/work/gamma";
+        let gamma = "site/cc";
         // The last two replacements keep wanted() at two. Only the
         // unselected quantity or the identity changes in the staged row.
         for (instance, could_use, waiting, wanted) in [
@@ -2465,7 +2465,7 @@ fn demand_receipt_distinguishes_replaced_keys_only_inside_the_horizon() {
 #[test]
 fn direct_same_count_demand_replacement_depends_on_coverage_version() {
     let b = binding();
-    let instance = "d:/work/alpha";
+    let instance = "site/aa";
     for advance in [false, true] {
         for republished in [false, true] {
             let mut store = CoverageStore::new(advance);

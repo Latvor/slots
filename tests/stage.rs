@@ -84,8 +84,8 @@ fn complete_input() -> Input {
             r(5000.0, RotationKind::Rotate, Some("h1")),
         ],
         demand: vec![
-            d(10.0, r"D:\Work\Alpha", 2, 5, false),
-            d(20.0, "d:/work/beta", 1, 3, true),
+            d(10.0, r"Site\Aa", 2, 5, false),
+            d(20.0, "site/bb", 1, 3, true),
         ],
         pools: vec![
             pool("pool-b", &["p3"], Some(4.0), Some(1.5)),
@@ -566,23 +566,23 @@ fn windows_keep_inclusive_edges_and_drop_old_and_future_rows() {
 fn demand_is_keyed_by_normalized_instance_and_refuses_duplicates() {
     let stage = produce(&complete_input()).unwrap();
     let keys: Vec<&str> = stage.demand.keys().map(String::as_str).collect();
-    assert_eq!(keys, ["d:/work/alpha", "d:/work/beta"]);
-    assert_eq!(stage.demand["d:/work/alpha"].instance, "d:/work/alpha");
-    assert_eq!(stage.demand["d:/work/alpha"].wanted(), 2);
-    assert_eq!(stage.demand["d:/work/beta"].wanted(), 3);
+    assert_eq!(keys, ["site/aa", "site/bb"]);
+    assert_eq!(stage.demand["site/aa"].instance, "site/aa");
+    assert_eq!(stage.demand["site/aa"].wanted(), 2);
+    assert_eq!(stage.demand["site/bb"].wanted(), 3);
 
     let mut duplicate = complete_input();
-    duplicate.demand.push(d(5.0, r"D:\WORK\BETA", 0, 0, false));
+    duplicate.demand.push(d(5.0, r"SITE\BB", 0, 0, false));
     assert_eq!(
         produce(&duplicate),
-        Err(StageError::DuplicateDemand("d:/work/beta".into()))
+        Err(StageError::DuplicateDemand("site/bb".into()))
     );
 
     // A stale row does not collide with a current row for the same instance.
     let mut stale = complete_input();
     stale
         .demand
-        .push(d(DEMAND_HORIZON_S + 30.0, "d:/work/beta", 0, 0, false));
+        .push(d(DEMAND_HORIZON_S + 30.0, "site/bb", 0, 0, false));
     assert_eq!(produce(&stale).unwrap().demand.len(), 2);
 
     let mut empty = complete_input();
@@ -593,7 +593,7 @@ fn demand_is_keyed_by_normalized_instance_and_refuses_duplicates() {
     nan.demand[0].at = f64::NAN;
     assert_eq!(
         produce(&nan),
-        Err(StageError::InvalidDemand("d:/work/alpha".into()))
+        Err(StageError::InvalidDemand("site/aa".into()))
     );
 }
 

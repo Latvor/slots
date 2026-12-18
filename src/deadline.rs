@@ -1,4 +1,4 @@
-//! Weekly pacing evidence read from a configured Membus v2 quota namespace.
+//! Weekly pacing evidence read from a configured bus v2 quota namespace.
 //! The host supplies one consistent read of each member's observation and head,
 //! and a UTC interval proved by its clock owner (including continuity after restart).
 //! Only the owner sets or retires a head. A horizon is an input to the existing

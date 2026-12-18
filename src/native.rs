@@ -1,7 +1,7 @@
 //! Pure binding of operating quota caller snapshots and Slots stage transitions
-//! to native Membus v2 record contracts.
+//! to native bus v2 record contracts.
 //!
-//! The host reads Membus v2 records under its own pass lock and hands their exact
+//! The host reads bus v2 records under its own pass lock and hands their exact
 //! namespace, key, value bytes and committed version to this module. Nothing here
 //! opens a store, bus, file, process or clock, and no tenant, provider or account
 //! is named: namespaces, the stage owner and every profile or instance are opaque
@@ -13,7 +13,7 @@
 //!   duplicated, re-keyed, malformed or miscounted record refuses the whole bind.
 //! * [`caller_snapshot`] binds the quota owner's published `state/<profile>`
 //!   projections (fenced by `coverage/quota-state`) to one pass clock.
-//! * [`plan`] turns a complete stage and caller snapshot into one guarded Membus
+//! * [`plan`] turns a complete stage and caller snapshot into one guarded bus
 //!   v2 transaction that advances the single stage receipt owned by the declared
 //!   owner, and [`confirm`] checks the committed versions and exact readback.
 //!
@@ -62,7 +62,7 @@ pub struct Acquisition {
     pub rows: Vec<Record>,
     /// Coverage records read again after the rows.
     pub after: Vec<Record>,
-    /// Inference pool measurements; these are not Membus records.
+    /// Inference pool measurements; these are not bus records.
     pub pools: Vec<Pool>,
 }
 
@@ -316,7 +316,7 @@ fn demand_row(record: &Record) -> Result<DemandRow, BindError> {
     })
 }
 
-/// Bind one pass's Membus v2 records to a stage [`Input`].
+/// Bind one pass's bus v2 records to a stage [`Input`].
 pub fn bind(binding: &Binding, acquisition: &Acquisition) -> Result<Input, BindError> {
     let at = acquisition.at;
     if !at.is_finite() || at < 0.0 {
@@ -692,7 +692,7 @@ pub struct Put {
     pub value: Vec<u8>,
 }
 
-/// A Membus v2 lease the host holds over the stage receipt for this pass.
+/// A bus v2 lease the host holds over the stage receipt for this pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseGuard {
     pub namespace: String,
@@ -966,14 +966,14 @@ pub(crate) fn coverage_guards(
 }
 
 impl Plan {
-    /// Exact Membus v2 `POST /v2/tx` body: flushed, version guarded and, when
+    /// Exact bus v2 `POST /v2/tx` body: flushed, version guarded and, when
     /// supplied, fenced by the host's lease over the stage receipt.
     pub fn transaction(&self, lease: Option<&LeaseGuard>) -> String {
         transaction(&self.guards, &self.puts, lease)
     }
 }
 
-/// Serde wire form of a flushed, guarded Membus v2 `POST /v2/tx` body.
+/// Serde wire form of a flushed, guarded bus v2 `POST /v2/tx` body.
 pub(crate) fn transaction(guards: &[Guard], puts: &[Put], lease: Option<&LeaseGuard>) -> String {
     let mut w = Writer::default();
     w.open('{');

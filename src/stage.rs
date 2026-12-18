@@ -973,7 +973,7 @@ mod tests {
 
     #[test]
     fn instance_keys_normalize_separators_and_case() {
-        assert_eq!(instance_key(r"D:\Work\Alpha"), "d:/work/alpha");
+        assert_eq!(instance_key(r"Site\Aa"), "site/aa");
     }
 
     #[test]

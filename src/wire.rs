@@ -1,4 +1,4 @@
-//! Shared native Membus v2 record, binding, guard, and error primitives.
+//! Shared native bus v2 record, binding, guard, and error primitives.
 
 use crate::json::{self, Value};
 use crate::stage::{Source, StageError};
@@ -10,16 +10,16 @@ pub const SOURCE_WINDOW_PROTOCOL: &str = "native-source-window/v1";
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
 /// Most rows any one source may contribute to a bind.
 pub const MAX_ROWS: usize = 4096;
-/// Maximum UTF-8 byte length of a namespace in the Membus v2 protocol.
+/// Maximum UTF-8 byte length of a namespace in the bus v2 protocol.
 pub const MAX_NAMESPACE_BYTES: usize = 256;
 
-/// One Membus v2 record exactly as the host read it.
+/// One bus v2 record exactly as the host read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub namespace: String,
     pub key: String,
     pub value: Vec<u8>,
-    /// Committed record version; Membus never commits version 0.
+    /// Committed record version; the bus never commits version 0.
     pub version: u64,
 }
 
@@ -238,7 +238,7 @@ impl From<StageError> for BindError {
     }
 }
 
-/// Membus v2 compare-and-swap precondition.
+/// bus v2 compare-and-swap precondition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expected {
     Absent,

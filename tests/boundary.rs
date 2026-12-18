@@ -1,6 +1,6 @@
 // The crate stays a dependency-free policy candidate: no storage engine, bus client,
-// model codec or other package may enter its build. Production storage, Membus and
-// Codex integration belong to machine-tools `rust-slots-delivery`, not to this crate.
+// model codec or other package may enter its build. Production storage, the bus and
+// Codex integration belong to the host, not to this crate.
 
 const MANIFEST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
 const LOCKFILE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"));
@@ -112,8 +112,8 @@ fn lockfile_holds_only_this_package() {
 
 // The stage producer consumes already-read inputs at a supplied pass clock. Library
 // sources must not open files, spawn processes, reach a network, read a clock or name
-// an embedded database engine (FD-34: zero SQLite).
-// The native binding decodes Membus v2 records the host already read; it holds no
+// a storage engine.
+// The native binding decodes bus v2 records the host already read; it holds no
 // bus client either, so it is held to the same purity.
 const SOURCES: [(&str, &str); 10] = [
     ("src/wire.rs", include_str!("../src/wire.rs")),

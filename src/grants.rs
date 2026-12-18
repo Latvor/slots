@@ -1,5 +1,5 @@
 //! Pure accounting of submit-and-sleep agent-slot release against retained
-//! compute grants, published as a guarded native Membus v2 slot receipt.
+//! compute grants, published as a guarded native bus v2 slot receipt.
 //!
 //! An agent that dispatches build or test work may carry its own agent unit
 //! inside the dispatched job's resource vector. While it waits in the
@@ -12,7 +12,7 @@
 //! it.
 //!
 //! The host reads the scheduler's capacity cut and its ticket, launch and
-//! custody rows at one Membus v2 read sequence and hands their exact namespace,
+//! custody rows at one bus v2 read sequence and hands their exact namespace,
 //! key, bytes and committed version to [`account`]. Every key layout, schema
 //! and state name comes from the caller's [`Contract`]; nothing here names a
 //! tenant, product or scheduler, and nothing opens a store, bus, file, process
@@ -232,7 +232,7 @@ where
     sha256::hex(w.out.as_bytes())
 }
 
-/// Records the host read at one Membus v2 read sequence.
+/// Records the host read at one bus v2 read sequence.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GrantAcquisition {
     /// Pass clock, in epoch seconds.
@@ -1838,7 +1838,7 @@ impl GrantPlan {
         matches!(self.transition, GrantTransition::Current { .. })
     }
 
-    /// Exact Membus v2 `POST /v2/tx` body; `None` for a current plan.
+    /// Exact bus v2 `POST /v2/tx` body; `None` for a current plan.
     pub fn transaction(&self, lease: Option<&LeaseGuard>) -> Option<String> {
         (!self.is_current()).then(|| native::transaction(&self.guards, &self.puts, lease))
     }

@@ -1,19 +1,18 @@
 # Slots (`slots-allocator`)
 
 > **Status: Active dependency-free contract library (`native`) + unadopted root policy candidate (`Allocator`, `slot_holders`).**
-> - **Active in production:** `machine-tools/rust-slots-delivery` (and installed `slots` / `slots-host` binaries) actively pins `slots-allocator` and consumes `slots_allocator::native` (`SOURCE_WINDOW_PROTOCOL`, `BindError`, `Record`, `decode_source_window`) for typed Membus v2 source-window binding and protocol validation.
-> - **Unadopted policy candidate:** Live whole-slot allocation, preview, compatibility computation, and final publication remain owned by `machine-tools/rust-slots-delivery`. The root `Allocator` / `slot_holders` policy candidate is retained as a standalone reference implementation and control suite; do not mix its tagged-credit state with production state without an explicit migration covering preview, committed allocation, and publication.
+> - **Native contracts:** `slots_allocator::native` (`SOURCE_WINDOW_PROTOCOL`, `BindError`, `Record`, `decode_source_window`) provides typed source-window binding and protocol validation for host readers.
+> - **Unadopted policy candidate:** Live whole-slot allocation, preview, compatibility computation, and final publication are outside this crate. The root `Allocator` / `slot_holders` policy candidate is retained as a standalone reference implementation and control suite; do not mix its tagged-credit state with host state without an explicit migration covering preview, committed allocation, and publication.
 
 This focused, dependency-free Rust library provides pure, I/O-free native source-window contracts (`native`), pass snapshot/grant/cache/deadline/reservation modules (`stage`, `grants`, `cache`, `deadline`, `reservation`), and the unadopted whole-slot allocation reference (`Allocator`, `slot_holders`). It performs no I/O, launches no work, and selects no operating policy or caller.
 
 `Allocator::new(tenure)` requires an explicit positive policy choice. Its
 `whole_slots(parts, credit, minimums, order)` method returns slots and numeric
 credit. Ordered entry vectors represent the identified incumbent caller's objects,
-which `machine-tools` has since retired; current production has no binding for
-the root `Allocator` / `slot_holders` candidate (historical `SOURCE.md` and `REPRESENTATION.md` were retired into
-Membus `repo-slots`). Discard the returned credit for a
-preview; persist it only with the legitimate committed pass. Consult Membus
-`repo-slots` before considering a binding or migration for `Allocator`.
+which have since been retired; there is no host binding for
+the root `Allocator` / `slot_holders` candidate. Discard the returned credit for a
+preview; persist it only with the legitimate committed pass. Consult the maintainers
+before considering a binding or migration for `Allocator`.
 
 `slot_holders` consumes already-resolved instance and parent identities. It drops
 only children with supplied `ConfirmedStopped` evidence. Its observation enum is
@@ -24,8 +23,8 @@ The canonical runtime adapter and production caller binding for `slot_holders` r
 reads each owner's coverage attestation, the quota and rotation event windows, demand
 rows and inference pool measurements, then the attestations again, under its own pass
 lock, and supplies them in memory. The producer refuses a stage whose coverage moved
-between the two reads, keeps only recognized events inside each window (quota 1 h,
-rotation 2 h, demand 180 s), keys demand by normalized instance and orders everything
+between the two reads, keeps only recognized events inside each source window (see `Source::horizon`),
+keys demand by lower-cased instance and orders all rows
 canonically. A source is covered only by a complete attestation reaching back over its
 horizon and ending at most 60 s before the clock; an absent attestation never certifies
 an empty window. Incomplete stages are still produced for previews, but
@@ -47,7 +46,7 @@ module opens no store, bus, file, process or clock; reading the sources, holding
 pass lock and switching any scheduled command remain the host's job.
 
 `native` binds operating quota caller snapshots and stage transitions to the native
-Membus v2 record contracts without holding a bus client. The host supplies each read
+bus v2 record contracts without holding a bus client. The host supplies each read
 record's namespace, key, exact value bytes and committed version. `native::bind`
 accepts only the owners' `native-source-window/v1` coverage at `coverage/<source>`
 and rows at the keys those owners derive (`event/<ms>/<position>-<sha256>`,
@@ -73,7 +72,7 @@ dispatched job keeps. An agent may carry its own agent unit inside a build or te
 vector; after the scheduler records a job-keyed handoff and releases that share from the
 job's current grant (job key, grant generation and fence attempt), the payload keeps the
 rest of its original vector and the freed unit can admit another agent. The host reads the
-scheduler's capacity cut and its ticket, launch and custody rows at one Membus v2 read
+scheduler's capacity cut and its ticket, launch and custody rows at one bus v2 read
 sequence; every key layout, schema and state name arrives through the caller's
 `grants::Contract`. `grants::account` reports `occupied_agent_slots`,
 `sleeping_handed_off_agents` (distinct requesters with no share still charged) and
@@ -122,4 +121,4 @@ changes; `tests/boundary.rs` also refuses file, process, network, clock and
 embedded database use in library sources, retired and barred names in library and test
 sources, and any scheduler name in library sources.
 
-Architecture, contracts, and module relationships for this repository are maintained natively in Membus (`repo-slots`).
+Architecture, contracts, and module relationships for this repository are documented in this repository's sources and tests.

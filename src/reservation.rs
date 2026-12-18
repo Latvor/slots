@@ -37,8 +37,8 @@ impl Operation {
         }
     }
 
-    /// Conditional request for a host with the Membus atomic KV POST capability.
-    /// Bind a stable X-Membus-Idempotency-Key to this logical operation.
+    /// Conditional request for a host with the bus atomic KV POST capability.
+    /// Bind a stable idempotency-key header to this logical operation.
     pub fn atomic_body(self) -> String {
         match self {
             Self::FetchAddIfLe { amount, ceiling } => format!(

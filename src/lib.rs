@@ -1,10 +1,8 @@
 //! Dependency-free slots native source-window contracts and pure allocation reference.
 //!
-//! `native` is consumed by `machine-tools/rust-slots-delivery` for typed Membus v2
-//! source-window contracts; no files, processes, clocks, or runtime readers live here.
-//! Root `Allocator` and `slot_holders` ordered entries represent a retired incumbent
-//! caller's objects and remain unadopted in production (see Membus `repo-slots` for
-//! candidate wire semantics and migration limits).
+//! `native` provides typed bus v2 source-window contracts; no files, processes,
+//! clocks, or runtime readers live here. Root `Allocator` and `slot_holders` ordered
+//! entries represent a retired incumbent caller's objects and remain unadopted.
 
 use std::collections::{BTreeMap, BTreeSet};
 

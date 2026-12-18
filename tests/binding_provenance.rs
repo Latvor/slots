@@ -17,8 +17,8 @@ fn contract() -> Contract {
         capacity_schema: "scheduler.capacity-cut.v1".into(),
         ticket_prefix: "ticket/".into(),
         launch_prefix: "launch/".into(),
-        custody_prefix: "task-grant/".into(),
-        custody_schema: "scheduler.task-grant-custody.v1".into(),
+        custody_prefix: "grant-row/".into(),
+        custody_schema: "other.grant-custody.v1".into(),
         agent_resource: "agent".into(),
         running_state: "running".into(),
         terminal_states: ["done", "failed", "cancelled"]

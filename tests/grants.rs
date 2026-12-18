@@ -34,8 +34,8 @@ fn contract() -> Contract {
         capacity_schema: "lineup.capacity-cut.v1".into(),
         ticket_prefix: "ticket/".into(),
         launch_prefix: "launch/".into(),
-        custody_prefix: "task-grant/".into(),
-        custody_schema: "lineup.task-grant-custody.v1".into(),
+        custody_prefix: "grant-row/".into(),
+        custody_schema: "example.grant-custody.v1".into(),
         agent_resource: "agent".into(),
         running_state: "running".into(),
         terminal_states: TERMINAL.iter().map(|s| s.to_string()).collect(),
@@ -251,12 +251,12 @@ impl Model {
             .collect();
         let (hg, hf, hat) = c.handoff;
         let value = format!(
-            r#"{{"schema":"lineup.task-grant-custody.v1","ticket_id":{id},"requester":{},"original":{{{}}},"share":{share},"handoff":{{"grant_generation":{hg},"fence_ctime":{hf},"consumer":"continuation","consumer_ref":"resume/{id}","handed_off_at_s":{hat}}},"releases":{{{}}}}}"#,
+            r#"{{"schema":"example.grant-custody.v1","ticket_id":{id},"requester":{},"original":{{{}}},"share":{share},"handoff":{{"grant_generation":{hg},"fence_ctime":{hf},"consumer":"continuation","consumer_ref":"resume/{id}","handed_off_at_s":{hat}}},"releases":{{{}}}}}"#,
             requester_json(&c.requester),
             original.join(","),
             releases.join(",")
         );
-        self.bus.put(SCHED, &format!("task-grant/{id}"), value);
+        self.bus.put(SCHED, &format!("grant-row/{id}"), value);
     }
 
     fn dispatch(&mut self, id: u64, opt: Option<Req>, uses: &[(&'static str, f64)]) {
@@ -1091,7 +1091,7 @@ fn refuse(m: &Model) -> GrantError {
 }
 
 fn custody_text(m: &Model) -> String {
-    String::from_utf8(m.bus.get(SCHED, "task-grant/7").unwrap().value).unwrap()
+    String::from_utf8(m.bus.get(SCHED, "grant-row/7").unwrap().value).unwrap()
 }
 
 fn ticket_text(m: &Model) -> String {
@@ -1110,7 +1110,7 @@ fn ghost_and_split_releases_refuse() {
     assert_eq!(refuse(&m), GrantError::GhostRelease { job: BUILD });
     // ... or with no custody row at all.
     m.custody.clear();
-    m.bus.kv.remove(&(SCHED.into(), "task-grant/7".into()));
+    m.bus.kv.remove(&(SCHED.into(), "grant-row/7".into()));
     assert_eq!(refuse(&m), GrantError::GhostRelease { job: BUILD });
 
     // Custody released the current grant but the ticket still charges it.
@@ -1149,7 +1149,7 @@ fn duplicate_misfiled_or_misfenced_releases_refuse() {
 
     let mut d = released_model();
     let doubled = text.replace(entry, &format!("{entry},{entry}"));
-    set(&mut d, "task-grant/7", &doubled);
+    set(&mut d, "grant-row/7", &doubled);
     assert!(matches!(
         refuse(&d),
         GrantError::Malformed {
@@ -1161,7 +1161,7 @@ fn duplicate_misfiled_or_misfenced_releases_refuse() {
     let mut d = released_model();
     set(
         &mut d,
-        "task-grant/7",
+        "grant-row/7",
         &text.replace(r#""1":{"#, r#""2":{"#),
     );
     assert!(matches!(refuse(&d), GrantError::FenceMismatch { .. }));
@@ -1173,7 +1173,7 @@ fn duplicate_misfiled_or_misfenced_releases_refuse() {
         1,
     );
     assert_ne!(wrong_fence, text);
-    set(&mut d, "task-grant/7", &wrong_fence);
+    set(&mut d, "grant-row/7", &wrong_fence);
     assert!(matches!(refuse(&d), GrantError::FenceMismatch { .. }));
 
     // A release ahead of the current grant.
@@ -1188,14 +1188,14 @@ fn duplicate_misfiled_or_misfenced_releases_refuse() {
         ),
     );
     assert_ne!(ahead, text);
-    set(&mut d, "task-grant/7", &ahead);
+    set(&mut d, "grant-row/7", &ahead);
     assert!(matches!(refuse(&d), GrantError::FenceMismatch { .. }));
 
     // A released vector other than the opted-in share.
     let mut d = released_model();
     set(
         &mut d,
-        "task-grant/7",
+        "grant-row/7",
         &text.replace(
             r#""released":{"agent":1024}"#,
             r#""released":{"agent":1024,"cpu":1024}"#,
@@ -1207,7 +1207,7 @@ fn duplicate_misfiled_or_misfenced_releases_refuse() {
     let mut d = released_model();
     set(
         &mut d,
-        "task-grant/7",
+        "grant-row/7",
         &text.replace(
             r#""handoff":{"grant_generation":1,"fence_ctime":11"#,
             r#""handoff":{"grant_generation":1,"fence_ctime":10"#,
@@ -1224,7 +1224,7 @@ fn custody_that_disagrees_with_its_ticket_refuses() {
     let mut d = released_model();
     set(
         &mut d,
-        "task-grant/7",
+        "grant-row/7",
         &text.replace(r#""cpu":4096"#, r#""cpu":8192"#),
     );
     assert_eq!(refuse(&d), GrantError::OriginalChanged { job: BUILD });
@@ -1232,7 +1232,7 @@ fn custody_that_disagrees_with_its_ticket_refuses() {
     let mut d = released_model();
     set(
         &mut d,
-        "task-grant/7",
+        "grant-row/7",
         &text.replace(r#""pid":4100"#, r#""pid":4101"#),
     );
     assert_eq!(refuse(&d), GrantError::RequesterMismatch { job: BUILD });
@@ -1240,15 +1240,15 @@ fn custody_that_disagrees_with_its_ticket_refuses() {
     let mut d = released_model();
     set(
         &mut d,
-        "task-grant/7",
-        &text.replace("lineup.task-grant-custody.v1", "other.custody.v1"),
+        "grant-row/7",
+        &text.replace("example.grant-custody.v1", "other.custody.v1"),
     );
     assert!(matches!(refuse(&d), GrantError::SchemaMismatch { .. }));
 
     let mut d = released_model();
     set(
         &mut d,
-        "task-grant/7",
+        "grant-row/7",
         &text.replace(r#""ticket_id":7"#, r#""ticket_id":8"#),
     );
     assert!(matches!(refuse(&d), GrantError::KeyMismatch { .. }));
@@ -1387,7 +1387,7 @@ fn binding_and_contract_validation() {
     c.launch_prefix = "ticket/launch/".into();
     assert!(GrantBinding::new(SCHED, RECEIPTS, OWNER, c).is_err());
     let mut c = contract();
-    c.custody_prefix = "task-grant".into();
+    c.custody_prefix = "grant-row".into();
     assert!(GrantBinding::new(SCHED, RECEIPTS, OWNER, c).is_err());
     let mut c = contract();
     c.capacity_key = "ticket/capacity".into();
@@ -1527,7 +1527,7 @@ fn receipt_records_when_handoff_and_release_happened() {
     assert_eq!(job.release.as_ref().unwrap().at_s, 1_796_160_010);
     assert_eq!(
         job.versions.custody,
-        m.bus.get(SCHED, "task-grant/7").map(|r| r.version)
+        m.bus.get(SCHED, "grant-row/7").map(|r| r.version)
     );
     let text = r.canonical();
     for field in [
@@ -1676,7 +1676,7 @@ fn grants_plan_fences_capacity_and_row_versions_against_concurrent_advance() {
     let mut m = released_model();
     let snap = m.snapshot(AT);
     let p = plan(&binding(), &snap, None).unwrap();
-    // Receipt guard + capacity + ticket/7 + launch/7 + task-grant/7.
+    // Receipt guard + capacity + ticket/7 + launch/7 + grant-row/7.
     assert_eq!(p.guards.len(), 5);
     assert!(p.guards.contains(&Guard {
         namespace: SCHED.into(),
@@ -1702,7 +1702,7 @@ fn disappearance_replays_at_one_version_until_accounting_changes() {
     // Model a terminal group leaving the acquisition before the next publication.
     // The receipt witnesses disappearance, not the scheduler's terminal state.
     m.settle(BUILD, "done");
-    for prefix in ["ticket", "launch", "task-grant"] {
+    for prefix in ["ticket", "launch", "grant-row"] {
         let key = (SCHED.into(), format!("{prefix}/{BUILD}"));
         assert!(m.bus.kv.remove(&key).is_some());
     }
@@ -1750,7 +1750,7 @@ fn disappearance_replays_at_one_version_until_accounting_changes() {
 /// Drop a job's scheduler rows, as a scheduler retiring a terminal group from
 /// the acquisition does.
 fn retire(m: &mut Model, id: u64) {
-    for prefix in ["ticket", "launch", "task-grant"] {
+    for prefix in ["ticket", "launch", "grant-row"] {
         let key = (SCHED.into(), format!("{prefix}/{id}"));
         assert!(m.bus.kv.remove(&key).is_some());
     }
@@ -2171,7 +2171,7 @@ fn terminal_custody_refuses_another_released_share_or_an_unread_ticket() {
                 let job = a.job(BUILD).unwrap();
                 assert_eq!(job.phase, Phase::Settled, "{case}");
                 assert_eq!(job.releases, 1, "{case}");
-                let custody = m.bus.get(SCHED, "task-grant/7").unwrap();
+                let custody = m.bus.get(SCHED, "grant-row/7").unwrap();
                 assert_eq!(job.versions.custody, Some(custody.version), "{case}");
                 assert_eq!(
                     a.job(SECOND).map(|j| j.phase),
@@ -2185,7 +2185,7 @@ fn terminal_custody_refuses_another_released_share_or_an_unread_ticket() {
                 let text = custody_text(&m);
                 let misfiled = text.replace(&filed, &other);
                 assert_ne!(misfiled, text);
-                set(&mut m, "task-grant/7", &misfiled);
+                set(&mut m, "grant-row/7", &misfiled);
                 assert_eq!(
                     account_both(&m, &census).unwrap_err(),
                     GrantError::ShareMismatch { job: BUILD },
@@ -2210,7 +2210,7 @@ fn retained_settled_custody_version_fences_receipt_publication() {
     let mut m = Model::new(1);
     settled_job(&mut m, BUILD);
     let census = census_of(&[]);
-    let key = format!("task-grant/{BUILD}");
+    let key = format!("grant-row/{BUILD}");
     let before = account_both(&m, &census).unwrap();
     let job = before.accounting.job(BUILD).unwrap();
     assert_eq!(job.phase, Phase::Settled);
@@ -2554,7 +2554,7 @@ fn running_census_includes_released_compute_even_when_slot_totals_match() {
     let mut partial = all.clone();
     partial
         .rows
-        .retain(|r| !matches!(r.key.as_str(), "ticket/7" | "launch/7" | "task-grant/7"));
+        .retain(|r| !matches!(r.key.as_str(), "ticket/7" | "launch/7" | "grant-row/7"));
     assert_eq!(all.rows.len(), partial.rows.len() + 3);
     assert_eq!(
         account_with_running_census(&binding(), &partial, &expected).unwrap_err(),
@@ -2781,7 +2781,7 @@ fn grant_source_versions_must_round_trip_before_a_put_is_planned() {
         "meta/ranked-capacity",
         "ticket/7",
         "launch/7",
-        "task-grant/7",
+        "grant-row/7",
     ] {
         for version in [LIMIT, LIMIT + 1] {
             let mut a = m.acquire(AT);
@@ -2800,7 +2800,7 @@ fn grant_source_versions_must_round_trip_before_a_put_is_planned() {
                 "meta/ranked-capacity" => snap.accounting.capacity_version,
                 "ticket/7" => job.versions.ticket,
                 "launch/7" => job.versions.launch.unwrap(),
-                "task-grant/7" => job.versions.custody.unwrap(),
+                "grant-row/7" => job.versions.custody.unwrap(),
                 _ => unreachable!(),
             };
             assert_eq!(observed, version);
