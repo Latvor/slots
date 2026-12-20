@@ -3087,3 +3087,139 @@ fn launch_plan_distinguishes_prior_release_from_current_custody() {
         ));
     }
 }
+
+// --------------------------------------------------------- read sequence fence
+
+#[test]
+fn grant_accounting_and_digest_are_independent_of_pass_clock() {
+    let model = released_model();
+    let first_read = model.acquire(AT);
+    let mut later_read = first_read.clone();
+    later_read.at = AT + 10.0;
+
+    let first = account(&binding(), &first_read).unwrap();
+    let later = account(&binding(), &later_read).unwrap();
+    assert_eq!(first.read_seq, later.read_seq);
+    assert!(later.at > first.at);
+    assert_eq!(first.accounting, later.accounting);
+    assert_eq!(first.accounting.digest(), later.accounting.digest());
+}
+
+#[test]
+fn grant_planner_checks_digest_then_clock_then_read_sequence() {
+    let mut model = released_model();
+    let binding = binding();
+    let original = model.acquire(AT);
+    let (_, initial) = model.publish(AT);
+    let resident = model.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+
+    // Use synthetic planner inputs to isolate fence precedence.
+    let regressed_seq = initial.read_seq - 1;
+    assert!(regressed_seq > 0 && regressed_seq < initial.read_seq);
+    for at in [AT + 10.0, AT] {
+        let mut replay = original.clone();
+        replay.at = at;
+        replay.read_seq = regressed_seq;
+        let snapshot = account(&binding, &replay).unwrap();
+        assert_eq!(snapshot.accounting.digest(), initial.digest);
+        assert_eq!(snapshot.read_seq, regressed_seq);
+        assert_eq!(snapshot.at, at);
+
+        let current = plan(&binding, &snapshot, Some(&resident)).unwrap();
+        assert_eq!(
+            current.transition,
+            GrantTransition::Current {
+                version: resident.version,
+            }
+        );
+        assert!(current.transaction(None).is_none());
+        assert_eq!(current.receipt, initial);
+    }
+
+    model.grant(BUILD, 2, 12);
+    for at in [AT - 10.0, AT] {
+        let mut changed = model.acquire(at);
+        changed.read_seq = regressed_seq;
+        let snapshot = account(&binding, &changed).unwrap();
+        assert_ne!(snapshot.accounting.digest(), initial.digest);
+        assert_eq!(snapshot.read_seq, regressed_seq);
+        assert!(snapshot.at <= initial.at);
+
+        assert_eq!(
+            plan(&binding, &snapshot, Some(&resident)).unwrap_err(),
+            GrantError::StaleOrRepeated {
+                resident: initial.at,
+                at,
+            }
+        );
+    }
+}
+
+#[test]
+fn grant_membership_change_advances_at_the_resident_read_sequence() {
+    let mut model = membership_fixture(false);
+    model.dispatch(SECOND, Some(AGENT_B), &build_uses());
+    let binding = binding();
+    let census = census_of(&[BUILD]);
+    let full_read = model.acquire(AT);
+    let full = account_with_running_census(&binding, &full_read, &census).unwrap();
+    let first = membership_plan(&model, &full, false);
+    confirm_membership_plan(&mut model, &first);
+    let resident = model.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    let initial = GrantReceipt::parse(&resident.value).unwrap();
+    assert_eq!(initial, first.receipt);
+
+    let mut later_read = full_read;
+    later_read.at = AT + 10.0;
+    let unchanged = account_with_running_census(&binding, &later_read, &census).unwrap();
+    assert_eq!(unchanged.read_seq, initial.read_seq);
+    assert!(unchanged.at > initial.at);
+    assert_eq!(unchanged.accounting.digest(), initial.digest);
+    let current = plan(&binding, &unchanged, Some(&resident)).unwrap();
+    assert_eq!(
+        current.transition,
+        GrantTransition::Current {
+            version: resident.version,
+        }
+    );
+
+    let ticket = format!("ticket/{SECOND}");
+    let launch = format!("launch/{SECOND}");
+    later_read
+        .rows
+        .retain(|row| row.key != ticket && row.key != launch);
+    let changed = account_with_running_census(&binding, &later_read, &census).unwrap();
+    assert_eq!(changed.read_seq, initial.read_seq);
+    assert_eq!(changed.at, unchanged.at);
+    assert_eq!(changed.accounting.agents, unchanged.accounting.agents);
+    assert_eq!(
+        unchanged.accounting.job(SECOND).unwrap().phase,
+        Phase::Waiting
+    );
+    assert!(changed.accounting.job(SECOND).is_none());
+    assert_ne!(changed.accounting.digest(), initial.digest);
+
+    let advance = plan(&binding, &changed, Some(&resident)).unwrap();
+    assert_eq!(
+        advance.transition,
+        GrantTransition::Advance {
+            from: initial.at,
+            version: resident.version,
+        }
+    );
+    assert_eq!(advance.receipt.previous, Some(resident.version));
+    assert_eq!(advance.receipt.read_seq, initial.read_seq);
+    assert_eq!(advance.receipt.digest, changed.accounting.digest());
+
+    // The same changed snapshot still reaches the strict fence below equality.
+    let mut regressed = changed;
+    regressed.read_seq -= 1;
+    assert!(regressed.read_seq > 0);
+    assert_eq!(
+        plan(&binding, &regressed, Some(&resident)).unwrap_err(),
+        GrantError::StaleReadSequence {
+            resident: initial.read_seq,
+            read_seq: regressed.read_seq,
+        }
+    );
+}
