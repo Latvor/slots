@@ -1015,6 +1015,69 @@ fn external_deficit_survives_expiry_without_a_running_charge() {
 }
 
 #[test]
+fn unconfigured_compute_stays_oversubscribed_until_expiry() {
+    let mut m = Model::default();
+    m.bus.put(
+        SCHED,
+        &contract().capacity_key,
+        r#"{"schema":"lineup.capacity-cut.v1","generation":1,"installed":{"agent":1024},"external":{"agent":0}}"#,
+    );
+    m.dispatch(BUILD, Some(AGENT_A), &[("agent", 1.0), ("cpu", 0.5)]);
+    m.grant(BUILD, 1, 11);
+    m.hand_off(BUILD, 1_796_160_001);
+    m.release(BUILD, 1_796_160_002, None);
+    let (_, running) = m.publish(AT + 3.0);
+    let a = &running.accounting;
+    assert_eq!(a.agents.free, 1);
+    assert_eq!(a.agents.released, 1);
+    assert_eq!(a.retained_compute_grants, 1);
+    assert_eq!(a.measured["cpu"], U / 2);
+    assert_eq!(a.oversubscribed, ["cpu"]);
+
+    m.settle(BUILD, "expired");
+    let (transition, expired) = m.publish(AT + 4.0);
+    assert!(matches!(transition, GrantTransition::Advance { .. }));
+    let a = &expired.accounting;
+    assert_eq!(a.agents.free, 1);
+    assert_eq!(a.agents.released, 0);
+    assert_eq!(a.retained_compute_grants, 0);
+    assert!(!a.measured.contains_key("cpu"));
+    assert!(a.oversubscribed.is_empty());
+}
+
+#[test]
+fn inconsistent_oversubscription_fails_even_with_a_matching_digest() {
+    let mut m = Model::new(1);
+    m.dispatch(BUILD, None, &[("agent", 2.0), ("cpu", 13.0), ("mem", 32.0)]);
+    m.grant(BUILD, 1, 11);
+    let (_, mut receipt) = m.publish(AT);
+    let mut resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    let mut snapshot = m.snapshot(AT + 1.0);
+    assert_eq!(snapshot.accounting.oversubscribed, ["agent", "cpu"]);
+
+    for names in [
+        vec!["agent"],
+        vec!["agent", "cpu", "mem"],
+        vec!["agent", "cpu", "cpu"],
+        vec!["cpu", "agent"],
+    ] {
+        snapshot.accounting.oversubscribed = names.into_iter().map(String::from).collect();
+        assert!(matches!(
+            plan(&binding(), &snapshot, None),
+            Err(GrantError::MalformedReceipt(_))
+        ));
+
+        receipt.accounting = snapshot.accounting.clone();
+        receipt.digest = receipt.accounting.digest();
+        resident.value = receipt.canonical().into_bytes();
+        assert!(matches!(
+            plan(&binding(), &snapshot, Some(&resident)),
+            Err(GrantError::MalformedReceipt(_))
+        ));
+    }
+}
+
+#[test]
 fn inconsistent_free_slots_fail_even_with_a_matching_digest() {
     let mut m = Model::new(1);
     m.dispatch(BUILD, None, &[("agent", 2.0)]);

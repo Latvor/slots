@@ -382,6 +382,15 @@ fn free_agent_slots(configured: u64, external: u64, occupied: u64) -> i64 {
     configured as i64 - external as i64 - occupied as i64
 }
 
+fn oversubscribed_resources<'a>(
+    measured: &'a Vector,
+    configured: &'a Vector,
+) -> impl Iterator<Item = &'a String> {
+    measured.iter().filter_map(move |(name, &used)| {
+        (used > configured.get(name).copied().unwrap_or_default()).then_some(name)
+    })
+}
+
 /// One snapshot's accounting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accounting {
@@ -402,7 +411,8 @@ pub struct Accounting {
     pub released: Vector,
     /// `external + original_demand - released`: what admission charges now.
     pub measured: Vector,
-    /// Resources whose measured occupancy exceeds configured capacity.
+    /// Resources whose measured occupancy exceeds configured capacity, in key
+    /// order. A resource absent from the capacity cut has zero capacity.
     pub oversubscribed: Vec<String>,
     pub jobs: Vec<Job>,
 }
@@ -1149,10 +1159,8 @@ pub fn account(
     let external_slots = units(&cap.external) / UNIT;
     let occupied = units(&charged) / UNIT;
     let free = free_agent_slots(configured_slots, external_slots, occupied);
-    let oversubscribed = measured
-        .iter()
-        .filter(|(name, n)| cap.installed.get(*name).copied().unwrap_or_default() < **n)
-        .map(|(name, _)| name.clone())
+    let oversubscribed = oversubscribed_resources(&measured, &cap.installed)
+        .cloned()
         .collect();
 
     Ok(GrantSnapshot {
@@ -1717,7 +1725,8 @@ impl GrantReceipt {
     }
 
     /// Decode a resident receipt, refusing any other protocol, a non-canonical
-    /// form, a digest mismatch or an inconsistent free agent slot count.
+    /// form, a digest mismatch, an inconsistent free agent slot count or an
+    /// inconsistent list of oversubscribed resources.
     pub fn parse(bytes: &[u8]) -> Result<Self, GrantError> {
         if bytes.len() > MAX_RECEIPT_BYTES {
             return Err(GrantError::ReceiptTooLarge);
@@ -1787,9 +1796,15 @@ impl GrantReceipt {
         if receipt.canonical().as_bytes() != bytes {
             return Err(bad("receipt is not in canonical form"));
         }
-        let a = &receipt.accounting.agents;
+        let accounting = &receipt.accounting;
+        let a = &accounting.agents;
         if a.free != free_agent_slots(a.configured, a.external, a.occupied_agent_slots) {
             return Err(bad("inconsistent free agent slot count"));
+        }
+        if !oversubscribed_resources(&accounting.measured, &accounting.configured)
+            .eq(&accounting.oversubscribed)
+        {
+            return Err(bad("inconsistent oversubscribed resources"));
         }
         Ok(receipt)
     }
