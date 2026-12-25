@@ -371,10 +371,15 @@ pub struct AgentSlots {
     pub occupied_agent_slots: u64,
     /// Agent slots released from current grants of running jobs.
     pub released: u64,
-    /// `configured - external - occupied`; negative only after a capacity cut
-    /// shrinks below running grants.
+    /// `configured - external - occupied_agent_slots`. External use alone
+    /// can leave a deficit even when no grants are running.
     pub free: i64,
     pub sleeping_handed_off_agents: u64,
+}
+
+// Both accounted and decoded counts are at most 2^53, so signed subtraction is exact.
+fn free_agent_slots(configured: u64, external: u64, occupied: u64) -> i64 {
+    configured as i64 - external as i64 - occupied as i64
 }
 
 /// One snapshot's accounting.
@@ -1143,7 +1148,7 @@ pub fn account(
     let configured_slots = units(&cap.installed) / UNIT;
     let external_slots = units(&cap.external) / UNIT;
     let occupied = units(&charged) / UNIT;
-    let free = configured_slots as i64 - external_slots as i64 - occupied as i64;
+    let free = free_agent_slots(configured_slots, external_slots, occupied);
     let oversubscribed = measured
         .iter()
         .filter(|(name, n)| cap.installed.get(*name).copied().unwrap_or_default() < **n)
@@ -1712,7 +1717,7 @@ impl GrantReceipt {
     }
 
     /// Decode a resident receipt, refusing any other protocol, a non-canonical
-    /// form or an accounting that no longer matches its digest.
+    /// form, a digest mismatch or an inconsistent free agent slot count.
     pub fn parse(bytes: &[u8]) -> Result<Self, GrantError> {
         if bytes.len() > MAX_RECEIPT_BYTES {
             return Err(GrantError::ReceiptTooLarge);
@@ -1781,6 +1786,10 @@ impl GrantReceipt {
         };
         if receipt.canonical().as_bytes() != bytes {
             return Err(bad("receipt is not in canonical form"));
+        }
+        let a = &receipt.accounting.agents;
+        if a.free != free_agent_slots(a.configured, a.external, a.occupied_agent_slots) {
+            return Err(bad("inconsistent free agent slot count"));
         }
         Ok(receipt)
     }

@@ -985,6 +985,64 @@ fn configured_capacity_change_leaves_measured_occupancy() {
 }
 
 #[test]
+fn external_deficit_survives_expiry_without_a_running_charge() {
+    let mut m = Model::default();
+    m.bus.put(
+        SCHED,
+        &contract().capacity_key,
+        r#"{"schema":"lineup.capacity-cut.v1","generation":1,"installed":{"agent":1024},"external":{"agent":2048}}"#,
+    );
+    m.dispatch(BUILD, None, &[("agent", 1.0)]);
+    m.grant(BUILD, 1, 11);
+    let (_, running) = m.publish(AT);
+    assert_eq!(running.accounting.agents.free, -2);
+
+    m.settle(BUILD, "expired");
+    let (_, expired) = m.publish(AT + 1.0);
+    let a = &expired.accounting;
+    assert_eq!(a.agents.occupied_agent_slots, 0);
+    assert_eq!(a.measured["agent"], 2 * U);
+    assert_eq!(a.agents.free, -1);
+    assert_eq!(a.oversubscribed, ["agent"]);
+    let (transition, replay) = m.publish(AT + 2.0);
+    assert!(matches!(transition, GrantTransition::Current { .. }));
+    assert_eq!(replay, expired);
+
+    m.set_capacity(2, 1);
+    let (_, cleared) = m.publish(AT + 3.0);
+    assert_eq!(cleared.accounting.agents.free, 1);
+    assert!(cleared.accounting.oversubscribed.is_empty());
+}
+
+#[test]
+fn inconsistent_free_slots_fail_even_with_a_matching_digest() {
+    let mut m = Model::new(1);
+    m.dispatch(BUILD, None, &[("agent", 2.0)]);
+    m.grant(BUILD, 1, 11);
+    let (_, mut receipt) = m.publish(AT);
+    let mut resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    let mut snapshot = m.snapshot(AT + 1.0);
+    assert_eq!(snapshot.accounting.agents.free, -1);
+
+    for free in [-2, 0, 1] {
+        snapshot.accounting.agents.free = free;
+        assert!(matches!(
+            plan(&binding(), &snapshot, None),
+            Err(GrantError::MalformedReceipt(_))
+        ));
+
+        // A resident receipt with the same incorrect balance must not replay as Current.
+        receipt.accounting.agents.free = free;
+        receipt.digest = receipt.accounting.digest();
+        resident.value = receipt.canonical().into_bytes();
+        assert!(matches!(
+            plan(&binding(), &snapshot, Some(&resident)),
+            Err(GrantError::MalformedReceipt(_))
+        ));
+    }
+}
+
+#[test]
 fn sleeping_agents_are_distinct_requesters_with_no_charged_share() {
     let mut m = Model::new(4);
     for (id, fence) in [(BUILD, 11), (SECOND, 21)] {
