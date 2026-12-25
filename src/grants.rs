@@ -1724,9 +1724,36 @@ impl GrantReceipt {
         w.out
     }
 
+    // The digest covers only accounting. An initial receipt introduces every
+    // job. Without the predecessor we can check each reported destination
+    // but cannot reconstruct which jobs changed on an advance.
+    fn changes_match_accounting(&self) -> bool {
+        let jobs = &self.accounting.jobs;
+        if !jobs.is_sorted_by(|a, b| a.job < b.job)
+            || !self.changes.is_sorted_by(|a, b| a.job < b.job)
+        {
+            return false;
+        }
+        if self.previous.is_none() {
+            return self.changes.len() == jobs.len()
+                && self.changes.iter().zip(jobs).all(|(change, job)| {
+                    change.job == job.job
+                        && change.from.is_none()
+                        && change.to == Some((job.phase, job.generation))
+                });
+        }
+        self.changes.iter().all(|change| {
+            let current = jobs
+                .binary_search_by_key(&change.job, |job| job.job)
+                .ok()
+                .map(|i| (jobs[i].phase, jobs[i].generation));
+            change.from != change.to && change.to == current
+        })
+    }
+
     /// Decode a resident receipt, refusing any other protocol, a non-canonical
-    /// form, a digest mismatch, an inconsistent free agent slot count or an
-    /// inconsistent list of oversubscribed resources.
+    /// form, a digest mismatch, inconsistent free slots or oversubscribed
+    /// resources, or changes that contradict the job accounting.
     pub fn parse(bytes: &[u8]) -> Result<Self, GrantError> {
         if bytes.len() > MAX_RECEIPT_BYTES {
             return Err(GrantError::ReceiptTooLarge);
@@ -1805,6 +1832,9 @@ impl GrantReceipt {
             .eq(&accounting.oversubscribed)
         {
             return Err(bad("inconsistent oversubscribed resources"));
+        }
+        if !receipt.changes_match_accounting() {
+            return Err(bad("inconsistent job changes"));
         }
         Ok(receipt)
     }

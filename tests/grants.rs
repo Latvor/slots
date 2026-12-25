@@ -1520,6 +1520,66 @@ fn binding_and_contract_validation() {
 
 // ------------------------------------------------------------- receipts
 
+fn assert_invalid_changes(m: &Model, receipt: &GrantReceipt) {
+    let mut resident = m.bus.get(RECEIPTS, GRANTS_RECEIPT_KEY).unwrap();
+    resident.value = receipt.canonical().into_bytes();
+    let snap = m.snapshot(AT + 20.0);
+    assert_eq!(receipt.digest, snap.accounting.digest());
+    assert!(matches!(
+        GrantReceipt::parse(&resident.value),
+        Err(GrantError::MalformedReceipt(_))
+    ));
+    assert!(matches!(
+        plan(&binding(), &snap, Some(&resident)),
+        Err(GrantError::MalformedReceipt(_))
+    ));
+}
+
+#[test]
+fn initial_receipt_must_introduce_every_job_from_absence() {
+    let mut m = released_model();
+    let (_, mut initial) = m.publish(AT);
+    let change = initial.changes.pop().unwrap();
+    assert_invalid_changes(&m, &initial);
+
+    initial.changes.push(Change {
+        from: Some((Phase::HandedOff, Some(1))),
+        ..change
+    });
+    assert_invalid_changes(&m, &initial);
+}
+
+#[test]
+fn advance_receipt_must_report_consistent_job_changes() {
+    let mut m = released_model();
+    m.publish(AT);
+    m.settle(BUILD, "done");
+    m.dispatch(SECOND, None, &build_uses());
+    m.grant(SECOND, 1, 12);
+    let (_, mut advanced) = m.publish(AT + 5.0);
+    let settled = advanced.changes[0].clone();
+    assert_eq!(settled.job, BUILD);
+    assert_eq!(settled.to, Some((Phase::Settled, Some(1))));
+
+    for to in [
+        None,
+        Some((Phase::Plain, Some(1))),
+        Some((Phase::Settled, Some(2))),
+    ] {
+        advanced.changes[0].to = to;
+        assert_invalid_changes(&m, &advanced);
+    }
+    advanced.changes[0].to = settled.to;
+    advanced.changes[0].from = settled.to;
+    assert_invalid_changes(&m, &advanced);
+
+    advanced.changes[0] = settled.clone();
+    advanced.changes.swap(0, 1);
+    assert_invalid_changes(&m, &advanced);
+    advanced.changes[0] = settled;
+    assert_invalid_changes(&m, &advanced);
+}
+
 #[test]
 fn receipt_transitions_refuse_foreign_stale_and_tampered_records() {
     let mut m = released_model();
