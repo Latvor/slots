@@ -1548,6 +1548,161 @@ impl CoverageStore {
 }
 
 #[test]
+fn coverage_conflict_does_not_refresh_a_cached_pass_at_the_same_revision() {
+    for advance in [false, true] {
+        let prior = advance.then(|| committed(&planned(AT - 60.0, None).unwrap(), 500));
+        let mut store = CoverageStore::new(false);
+        store.receipt = prior.clone();
+        store.seq = 501;
+        // Only the simulated guard lookup sees the host revision record.
+        store
+            .input
+            .before
+            .push(Record::new(STAGE, "inputs", "{}", 501));
+        let cache = PassCache::new(binding(), "inputs").unwrap();
+        let now = clock(AT_US);
+        let pass = cache
+            .get_or_load(501, now, |_| Ok(pass_records(501)))
+            .unwrap();
+        let stale = pass.plan(prior.as_ref(), now).unwrap();
+        store.republish(2);
+        assert_eq!(store.commit(&stale), None);
+
+        let later = clock(AT_US + 1);
+        let calls = std::cell::Cell::new(0);
+        let demand_version = store.input.before[2].version;
+        let reload = |_: &Binding| {
+            calls.set(calls.get() + 1);
+            let mut records = pass_records(501);
+            records.stage.before[2].version = demand_version;
+            records.stage.after[2].version = demand_version;
+            Ok(records)
+        };
+        let retry = cache.get_or_load(501, later, reload).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&pass, &retry));
+        let again = retry.plan(prior.as_ref(), later).unwrap();
+        assert_eq!(again, stale);
+        assert_eq!(store.commit(&again), None);
+        assert_eq!(store.receipt, prior);
+        assert_eq!(store.seq, 502);
+        assert_eq!(
+            cache
+                .get_or_load(501, clock(AT_US + 5_000_000), reload)
+                .unwrap_err(),
+            BindError::InvalidClock
+        );
+        assert_eq!(calls.get(), 0);
+
+        // An independent host acquisition can observe the new coverage.
+        let fresh = PassCache::new(binding(), "inputs").unwrap();
+        let current = fresh
+            .get_or_load(501, later, reload)
+            .unwrap()
+            .plan(prior.as_ref(), later)
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(current.transition, stale.transition);
+        assert_ne!(current.guards, stale.guards);
+        assert_eq!(store.commit(&current), Some(503));
+        assert_eq!(
+            confirm(&current, &[503], &[store.receipt.unwrap()]).unwrap(),
+            current.receipt
+        );
+    }
+}
+
+fn publish_direct(store: &mut CoverageStore) -> Plan {
+    let plan = store.read_plan();
+    let version = store.commit(&plan).unwrap();
+    let row = store.receipt.as_ref().unwrap();
+    assert_eq!(
+        confirm(&plan, &[version], std::slice::from_ref(row)).unwrap(),
+        plan.receipt
+    );
+    plan
+}
+
+#[test]
+fn caller_membership_does_not_date_a_profile_read_against_a_reopen() {
+    let publish = |read_at: Option<f64>, open: bool| {
+        let mut store = CoverageStore::new(false);
+        store.input.rows[0] = quota_row(AT - 60.0, 100, "closed", Some("p1"));
+        store.input.rows[1] = quota_row(AT - 40.0, 200, "opened", Some("p1"));
+        let time = read_at.map_or(String::new(), |t| format!(r#","read_at":{t}"#));
+        store.caller.rows[0].value =
+            format!(r#"{{"open":{open},"profile":"p1"{time}}}"#).into_bytes();
+        let caller = caller_snapshot(&binding(), &store.caller).unwrap();
+        assert_eq!(caller.open_profiles().contains(&"p1"), open);
+        let plan = publish_direct(&mut store);
+        assert!(plan.receipt.stage.contains(r#""event":"opened""#));
+        plan.puts
+    };
+    let before = publish(Some(AT - 50.0), true);
+    assert_eq!(before, publish(Some(AT - 35.0), true));
+    assert_eq!(before, publish(None, true));
+    assert_ne!(before, publish(None, false));
+}
+
+#[test]
+fn advancing_passes_check_caller_freshness_independently() {
+    let mut first = CoverageStore::new(false);
+    assert_eq!(publish_direct(&mut first).transition, Transition::Initial);
+    let at = AT + 1.0;
+    let next = |sample, open| {
+        let mut store = CoverageStore {
+            input: acquisition_at(at),
+            caller: caller_at(at),
+            receipt: first.receipt.clone(),
+            seq: first.seq,
+        };
+        store.input.rows = first.input.rows.clone();
+        for index in 0..3 {
+            store.republish(index);
+        }
+        store.seq += 1;
+        store.caller.rows[1] = state_row("p2", open, store.seq);
+        store.caller.before.as_mut().unwrap().value =
+            coverage_value("quota-state", sample, sample, true, 3).into_bytes();
+        store.caller.after = store.caller.before.clone();
+        store.republish(3);
+        store
+    };
+
+    // A later pass can bind a younger or older view of the same closed profile.
+    let limit = at - CALLER_FRESHNESS_S;
+    let mut older = next(limit, true);
+    let mut newer = next(at, false);
+    let old = publish_direct(&mut older);
+    let new = publish_direct(&mut newer);
+    assert_eq!(
+        old.transition,
+        Transition::Advance {
+            from: AT,
+            version: first.seq
+        }
+    );
+    assert_eq!(old.guards, new.guards);
+    assert_eq!(old.receipt.stage, new.receipt.stage);
+    assert_ne!(old.receipt.caller_digest, new.receipt.caller_digest);
+    assert_eq!(
+        confirm(&old, &[newer.seq], &[newer.receipt.unwrap()]).unwrap_err(),
+        PublishError::ReadbackMismatch(RECEIPT_KEY.into())
+    );
+    for (sample, error) in [
+        (limit - 1.0, BindError::CallerStale),
+        (at + 1.0, BindError::CallerAhead),
+    ] {
+        assert_eq!(
+            caller_snapshot(&binding(), &next(sample, true).caller).unwrap_err(),
+            error
+        );
+    }
+    let mut moved = next(limit, true);
+    moved.republish(3);
+    assert_eq!(moved.commit(&old), None);
+}
+
+#[test]
 fn direct_coverage_change_before_commit_requires_reacquisition() {
     for advance in [false, true] {
         for index in 0..4 {

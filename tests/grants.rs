@@ -123,6 +123,7 @@ struct Ticket {
     uses: Vec<(&'static str, f64)>,
     opt: Option<Req>,
     release: Option<(u64, u64)>,
+    browser_checkpoint: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -207,6 +208,9 @@ impl Model {
                 vector_json(&agent_share(&t.uses))
             );
         }
+        if let Some(g) = t.browser_checkpoint {
+            value += &format!(r#","browser_checkpoint_generation":{g}"#);
+        }
         if let Some((g, f)) = t.release {
             value += &format!(
                 r#","requester_release":{{"grant_generation":{g},"fence_ctime":{f},"released":{}}}"#,
@@ -267,6 +271,7 @@ impl Model {
                 uses: uses.to_vec(),
                 opt,
                 release: None,
+                browser_checkpoint: None,
             },
         );
         self.launches.insert(id, ("not-started", None, None));
@@ -277,6 +282,9 @@ impl Model {
     /// A new grant charges the original vector again.
     fn grant(&mut self, id: u64, generation: u64, fence: u64) {
         let t = self.tickets.get_mut(&id).unwrap();
+        if let Some(prior) = t.browser_checkpoint {
+            assert!(generation > prior, "ranked browser grants must advance");
+        }
         t.state = "running";
         t.release = None;
         self.launches
@@ -441,11 +449,17 @@ fn check_invariants(a: &Accounting) {
                 assert!(j.released.is_empty() && j.release.is_none());
             }
             Phase::Waiting | Phase::Settled => {
-                assert!(j.charged.is_empty() && j.released.is_empty());
+                assert!(j.charged.is_empty() && j.released.is_empty() && j.release.is_none());
             }
         }
-        // At most one release per grant generation.
-        assert!(j.releases <= j.generation.unwrap_or(0));
+        // Only a live grant bounds the distinct release generations.
+        // A checkpoint resets the launch but preserves custody.
+        if running(j.phase) && j.handoff.is_some() {
+            assert!(j.releases <= j.generation.unwrap());
+        }
+        if j.handoff.is_none() {
+            assert_eq!(j.releases, 0);
+        }
     }
 }
 
@@ -956,6 +970,75 @@ fn regrant_charges_original_again_and_releases_once_per_generation() {
         r.accounting.agents.released, 1,
         "only the current grant counts"
     );
+}
+
+#[test]
+fn browser_checkpoint_retains_release_history_without_a_live_grant() {
+    let mut m = Model::new(1);
+    let mut uses = build_uses().to_vec();
+    uses.push(("chrome:agent", 1.0));
+    m.dispatch(BUILD, Some(AGENT_A), &uses);
+    m.grant(BUILD, 1, 11);
+    assert!(m.hand_off(BUILD, 1_796_160_005));
+    assert_eq!(m.release(BUILD, 1_796_160_010, None), Outcome::Released);
+    let (_, first) = m.publish(AT + 11.0);
+    let released = first.accounting.job(BUILD).unwrap();
+    assert_eq!(released.phase, Phase::Released);
+    assert_eq!(released.charged["chrome:agent"], U);
+
+    // Yield keeps the ticket's release marker and the original custody row.
+    let (generation, _) = m.current(BUILD);
+    let ticket = m.tickets.get_mut(&BUILD).unwrap();
+    ticket.browser_checkpoint = Some(generation);
+    ticket.state = "waiting";
+    m.launches.insert(BUILD, ("not-started", None, None));
+    m.write_ticket(BUILD);
+    m.write_launch(BUILD);
+
+    let rows = m.acquire(AT + 12.0);
+    let waiting = account_with_running_census(&binding(), &rows, &census_of(&[])).unwrap();
+    assert_eq!(waiting, account(&binding(), &rows).unwrap());
+    assert_eq!(
+        account_with_running_census(&binding(), &rows, &census_of(&[BUILD])).unwrap_err(),
+        GrantError::RunningCensusMismatch {
+            expected_count: 1,
+            observed_count: 0
+        }
+    );
+    let (transition, middle) = m.publish(rows.at);
+    assert!(matches!(transition, GrantTransition::Advance { .. }));
+    assert_eq!(middle.accounting, waiting.accounting);
+    assert_eq!(
+        middle.changes,
+        vec![Change {
+            job: BUILD,
+            from: Some((Phase::Released, Some(1))),
+            to: Some((Phase::Waiting, None)),
+        }]
+    );
+    let job = middle.accounting.job(BUILD).unwrap();
+    assert_eq!((job.generation, job.fence), (None, None));
+    assert_eq!(job.versions.custody, released.versions.custody);
+    assert_eq!(job.releases, 1);
+    assert_eq!(middle.accounting.agents.occupied_agent_slots, 0);
+    assert_eq!(middle.accounting.agents.released, 0);
+
+    m.grant(BUILD, 2, 12);
+    let (transition, last) = m.publish(AT + 15.0);
+    assert!(matches!(transition, GrantTransition::Advance { .. }));
+    assert_eq!(
+        last.changes,
+        vec![Change {
+            job: BUILD,
+            from: Some((Phase::Waiting, None)),
+            to: Some((Phase::HandedOff, Some(2))),
+        }]
+    );
+    let job = last.accounting.job(BUILD).unwrap();
+    assert_eq!(job.fence, Some(12));
+    assert_eq!(job.releases, 1);
+    assert_eq!(job.charged, released.original);
+    assert_eq!(last.accounting.agents.occupied_agent_slots, 1);
 }
 
 #[test]
