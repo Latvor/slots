@@ -1,0 +1,182 @@
+--- a/quota.py
++++ b/quota.py
+@@ -78,2 +78,3 @@
+ import argparse
++import slots_occupancy as occupancy_model
+ import contextlib
+@@ -2202,3 +2203,3 @@
+         return 0 if a.get('session') in running else 1
+-    if a.get('claimed') or (a.get('session') and a['session'] in running):
++    if occupancy_model.started_or_finished(a) or (a.get('session') and a['session'] in running):
+         return 0
+@@ -2812,3 +2813,3 @@
+     running = {r.get('session') for rows in live.values() for r in rows}
+-    out = {p: len(rows) for p, rows in live.items()}
++    out = occupancy_model.observed_counts(live)
+     for a in st.get('assignments', []):
+@@ -3350,7 +3351,7 @@
+     skipped = set(filter(None, (os.environ.get('QUOTA_SKIP_SESSIONS') or '').split(',')))
+-    observed = {(p, r.get('session')): r for p, rows in live.items() for r in rows}
++    observed = occupancy_model.inventory(live)
+     # Process existence is separate from inference demand. Only a fresh complete
+     # Claude observation can establish current inactivity; unknown/cached stays charged.
+-    inactive = {key for key, row in observed.items() if backend == 'claude' and fresh
+-                and row.get('status') in ('idle', 'waiting', 'shell')}
++    inactive = {key for key, row in observed.items()
++                if backend == 'claude' and occupancy_model.inactive(live, row)}
+     running = {key: row for key, row in observed.items() if key not in inactive}
+@@ -3361,2 +3362,3 @@
+     retained = st.setdefault('permit_live', [])
++    observations = occupancy_model.retained_index(retained)
+     assignments = [a for a in st.get('assignments', []) if belongs(a)]
+@@ -3364,3 +3366,3 @@
+     for a in [*assignments, *(r for r in retained if belongs(r))]:
+-        observation = any(a is row for row in retained)
++        observation = id(a) in observations
+         a['permit_backend'] = backend
+@@ -3368,3 +3370,5 @@
+         if (
+-            not a.get('permit_released')
++            not observation
++            and (backend != 'claude' or occupancy_model.absent_observation(a, observed, skipped, fresh))
++            and not a.get('permit_released')
+             and not a.get('released')
+@@ -3382,3 +3386,3 @@
+         # Before its exact native receipt, session may identify the caller, not the new run.
+-        sid = a.get('session') if backend != 'codex' or a.get('receipt_verified') or a in retained else None
++        sid = a.get('session') if backend != 'codex' or a.get('receipt_verified') or observation else None
+         if backend=='codex' and 'legacy_continuations' in a and _legacy_continuation_active(a):
+@@ -3395,3 +3399,5 @@
+             a['permit_seen_live'] = True
+-        absent = gone or (fresh and a.get('permit_seen_live') and not present and key[1] not in skipped)
++        absent = gone or (occupancy_model.absent_observation(a, observed, skipped, fresh)
++                          if backend == 'claude' else
++                          fresh and a.get('permit_seen_live') and not present and key[1] not in skipped)
+         legacy_selection = (isinstance(a.get('legacy_selection'),dict)
+@@ -4036,2 +4042,4 @@
+         charged = admission_charge(st, backend, live, t, packet)
++        if dry_run and not codex:
++            occupancy_model.record_sample(live, stats, reads, charged)
+         target_exceeded = target is not None and charged + 1 > target
+--- a/slots.py
++++ b/slots.py
+@@ -116,2 +116,3 @@
+ import quota  # noqa: E402
++import slots_occupancy as occupancy_model  # noqa: E402
+
+@@ -996,3 +997,3 @@
+                 continue
+-            if loopstate.allocated(inst, cache):
++            if not occupancy_model.stopped(inst, load) and loopstate.allocated(inst, cache):
+                 run[inst] = weight
+@@ -1028,3 +1029,3 @@
+     unseated = w.get('unseated') if isinstance(w.get('unseated'), dict) else {}
+-    out['unseated'] = {res: {i: str(why) for i, why in table.items() if loopstate.allocated(i, cache)}
++    out['unseated'] = {res: {i: str(why) for i, why in table.items() if not occupancy_model.stopped(i, load) and loopstate.allocated(i, cache)}
+                        for res, table in unseated.items() if isinstance(table, dict)}
+@@ -1052,3 +1053,3 @@
+     run = {k: v for k, v in table.items() if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+-           and (n(k) == n(inst) or loopstate.allocated(k, cache))}
++           and not occupancy_model.stopped(k, load) and (n(k) == n(inst) or loopstate.allocated(k, cache))}
+     mine = [k for k in run if n(k) == n(inst)]
+@@ -1418,3 +1419,3 @@
+
+-def record_pass(t, infs, allocation=None):
++def record_pass(t, infs, allocation=None, *, sample=None):
+     """One line in passes/<date>.jsonl: each backend's sustain inputs (room, burn, measured occupancy) and each
+@@ -1426,2 +1427,8 @@
+         line = pass_record(infs,round(t))
++        if sample and not getattr(sample['live'], 'unknown', False):
++            try:
++                line['occupancy_evidence'] = session_reading(t, sample=sample)
++            except Exception as error:
++                # A failed diagnostic must not suppress the pass or its account record.
++                line['occupancy_evidence'] = {'unavailable': type(error).__name__}
+         if allocation:
+@@ -1487,3 +1494,3 @@
+     norm = lambda p: os.path.normcase(os.path.realpath(str(p)))
+-    seated = {norm(k): k for k in (listed or {})}
++    seated = {norm(k): k for k in (listed or {}) if not occupancy_model.stopped(k, load)}
+     out = {}
+@@ -1492,11 +1499,4 @@
+             continue
+-        config = load(inst, {}) or {}
+-        if isinstance(config, dict):
+-            try:
+-                runs = Path(config.get('runs') or Path(inst).parent / 'runs')
+-                status = load(runs / 'keepgoing.json', {})
+-            except (TypeError, ValueError):
+-                status = None
+-            if isinstance(status, dict) and status.get('state') == 'stopped':
+-                continue
++        if occupancy_model.stopped(inst, load):
++            continue
+         cur, seen = inst, {norm(inst)}
+@@ -1638,3 +1638,4 @@
+     claude_pool = [p for p in quota.all_profiles()]
+-    inf = inference(claude_pool, 'claude', t)
++    with occupancy_model.capture_sample() as sample:
++        inf = inference(claude_pool, 'claude', t)
+     pass_step('inference codex')
+@@ -1645,3 +1646,4 @@
+     hour = waits(t)
+-    slots = compute(t, ls, inf, inf_codex, quota_events(t - RECENT_S), prev, rule_table(t), hour, st.get('waits'),
++    shares = occupancy_model.current_shares(rule_table(t), load)
++    slots = compute(t, ls, inf, inf_codex, quota_events(t - RECENT_S), prev, shares, hour, st.get('waits'),
+                     read_demand(t), prev_at=st.get('at'), lineup_unknown=lineup_unknown)
+@@ -1681,3 +1683,3 @@
+     save(CURRENT, reading)
+-    record_pass(t, {'inference': inf, 'inference-codex': inf_codex}, slots)
++    record_pass(t, {'inference': inf, 'inference-codex': inf_codex}, slots, sample=sample)
+     with open(HISTORY, 'a', encoding='utf-8') as f:
+@@ -1823,5 +1825,5 @@
+
+-def session_reading(t=None):
++def session_reading(t=None, *, sample=None):
+     """inference in use by session, so every part of in_use is named by a reading. The same count quota's choose
+-    makes (occupancy: each live Claude session, plus each placement not yet showing as a session, at the share
++    makes (occupancy: each active Claude session, plus each placement not yet showing as a session, at the share
+     pending() gives it), split into rows, each with its profile and kind:
+@@ -1843,5 +1845,5 @@
+     import turnmeter
+-    st = quota.load(quota.STATE, {})
++    st = sample['state'] if sample else quota.load(quota.STATE, {})
+     inventory, _, _, owner_of = session_ownership(t, st)
+-    live = quota.live_sessions()
++    live = sample['live'] if sample else quota.live_sessions()
+     unknown = live.reason if getattr(live, 'unknown', False) else None  # then in_use is unknown, never the placements alone
+@@ -1897,15 +1899,17 @@
+     rows = []
+-    for p, ss in sorted(live.items()):
+-        for r in ss:
+-            sid = r.get('session')
+-            owner = owner_of(r)
+-            w, pct, reason = burn(p, sid)
+-            thr = through.get((p, sid)) if w is not None else None
+-            rows.append({'session': sid, 'profile': p, **owner, 'status': r.get('status'), 'counts': 1,
+-                         'subagents': subs.get(sid, 0), 'weighted_tokens_last_hour': w, 'week_pct_per_hour': pct,
+-                         **({'burn_unknown': reason} if reason else {}),
+-                         'tokens_through': iso(thr) if thr else None,
+-                         'meter_behind': r.get('status') == 'busy' and (not thr or t - thr > METER_BEHIND_S)})
+-    quota.claim_codex(st, t)  # a Codex choice claimed by the run it started counts as that run
++    for p, r in occupancy_model.sessions(live):
++        if sample and p not in sample['profiles']:
++            continue
++        sid = r.get('session')
++        owner = owner_of(r)
++        w, pct, reason = burn(p, sid)
++        thr = through.get((p, sid)) if w is not None else None
++        rows.append({'session': sid, 'profile': p, **owner, 'status': r.get('status'), 'counts': 1,
++                     'subagents': subs.get(sid, 0), 'weighted_tokens_last_hour': w, 'week_pct_per_hour': pct,
++                     **({'burn_unknown': reason} if reason else {}),
++                     'tokens_through': iso(thr) if thr else None,
++                     'meter_behind': r.get('status') == 'busy' and (not thr or t - thr > METER_BEHIND_S)})
+     for a in st.get('assignments') or []:
++        if quota.is_codex(a.get('profile')) or (sample and a.get('profile') not in sample['profiles']):
++            continue
+         n = quota.pending(a, t, running)
+@@ -1920,2 +1924,4 @@
+                          'tokens_through': None, 'meter_behind': False})
++    if sample:
++        return dict(occupancy_model.pass_evidence(rows, live.basis), charged=sample['charged'])
+     by_kind, by_profile = {}, {}

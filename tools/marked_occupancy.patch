@@ -1,0 +1,43 @@
+--- a/quota.py
++++ b/quota.py
+@@ -84,2 +84,3 @@
+ import argparse
++import slots_occupancy as occupancy_model
+ import contextlib
+@@ -5285,3 +5286,3 @@
+         return 0 if a.get('session') in running else 1
+-    if a.get('claimed') or (a.get('session') and a['session'] in running):
++    if occupancy_model.started_or_finished(a) or (a.get('session') and a['session'] in running):
+         return 0
+@@ -7568,3 +7569,3 @@
+     running = {r.get('session') for rows in live.values() for r in rows}
+-    out = {p: len(rows) for p, rows in live.items()}
++    out = occupancy_model.observed_counts(live)
+     for a in st.get('assignments', []):
+@@ -8074,7 +8075,7 @@
+     skipped = set(filter(None, (os.environ.get('QUOTA_SKIP_SESSIONS') or '').split(',')))
+-    observed = {(p, r.get('session')): r for p, rows in live.items() for r in rows}
++    observed = occupancy_model.inventory(live)
+     # Process existence is separate from inference demand. Only a fresh complete
+     # Claude observation can establish current inactivity; unknown/cached stays charged.
+-    inactive = {key for key, row in observed.items() if backend == 'claude' and fresh
+-                and row.get('status') in ('idle', 'waiting', 'shell')}
++    inactive = {key for key, row in observed.items()
++                if backend == 'claude' and occupancy_model.inactive(live, row)}
+     running = {key: row for key, row in observed.items() if key not in inactive}
+@@ -8088,2 +8089,3 @@
+     retained = st.setdefault('permit_live', [])
++    observations = occupancy_model.retained_index(retained)
+     assignments = [a for a in st.get('assignments', []) if a is not resuming and _permit_backend(a) == backend]
+@@ -8092,3 +8094,3 @@
+     for a in [*assignments, *(r for r in retained if _permit_backend(r) == backend)]:
+-        observation = any(a is row for row in retained)
++        observation = id(a) in observations
+         if not observation and 'legacy_before_start_retirement' in a:
+@@ -8140,3 +8142,5 @@
+             a['permit_seen_live'] = True
+-        absent = gone or (fresh and a.get('permit_seen_live') and not present and key[1] not in skipped)
++        absent = gone or (occupancy_model.absent_observation(a, observed, skipped, fresh)
++                          if backend == 'claude' else
++                          fresh and a.get('permit_seen_live') and not present and key[1] not in skipped)
+         settled = (a.get('cancelled') is True or a.get('launch_state') == 'ended' or _codex_run_ended(run)
