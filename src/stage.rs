@@ -69,6 +69,18 @@ pub struct Attestation {
     pub version: u64,
 }
 
+impl Attestation {
+    fn has_finite_edges(self) -> bool {
+        self.since.is_finite() && self.until.is_finite()
+    }
+
+    /// Inclusive for both stage classification and cache admission. Subtracting
+    /// the two rounded timestamps can disagree with this deadline at equality.
+    pub(crate) fn fresh_until(self) -> f64 {
+        self.until + FRESHNESS_S
+    }
+}
+
 /// One read of every source's attestation. `None` means the owner has none.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Attestations {
@@ -93,7 +105,7 @@ pub enum Coverage {
     Covered,
     /// The owner published no attestation.
     Absent,
-    /// The owner attested a window it marked incomplete.
+    /// The window is marked incomplete or the supplied times are invalid.
     Incomplete,
     /// The window starts after `at - horizon`.
     Short,
@@ -417,18 +429,26 @@ pub fn instance_key(value: &str) -> String {
     value.replace('\\', "/").to_lowercase()
 }
 
+fn valid_clock(at: f64) -> bool {
+    at.is_finite() && at >= 0.0
+}
+
 /// Classify one source's attestation at the pass clock.
+///
+/// A missing attestation is always [`Coverage::Absent`]. For a present window,
+/// an invalid clock or nonfinite edge yields [`Coverage::Incomplete`]. Use
+/// [`produce`] for the corresponding [`StageError`] and the two-read check.
 pub fn coverage(source: Source, attestation: Option<Attestation>, at: f64) -> Coverage {
     let Some(a) = attestation else {
         return Coverage::Absent;
     };
-    if !a.complete {
+    if !a.complete || !valid_clock(at) || !a.has_finite_edges() {
         Coverage::Incomplete
     } else if a.since > at - source.horizon() {
         Coverage::Short
     } else if a.until > at {
         Coverage::Ahead
-    } else if at - a.until > FRESHNESS_S {
+    } else if at > a.fresh_until() {
         Coverage::Stale
     } else {
         Coverage::Covered
@@ -439,19 +459,24 @@ fn in_window(t: f64, at: f64, horizon: f64) -> bool {
     t >= at - horizon && t <= at
 }
 
-/// Produce the stage for one pass from inputs read under one pass lock.
-pub fn produce(input: &Input) -> Result<Snapshot, StageError> {
+struct SourceWindows {
+    coverage: BTreeMap<Source, Coverage>,
+    versions: BTreeMap<Source, u64>,
+    gaps: Vec<Gap>,
+}
+
+fn source_windows(input: &Input) -> Result<SourceWindows, StageError> {
     let at = input.at;
-    if !at.is_finite() || at < 0.0 {
+    if !valid_clock(at) {
         return Err(StageError::InvalidClock);
     }
-    let mut coverage_map = BTreeMap::new();
+    let mut coverage_by_source = BTreeMap::new();
     let mut versions = BTreeMap::new();
     let mut gaps = Vec::new();
     for source in Source::ALL {
         let (before, after) = (input.before.get(source), input.after.get(source));
         for a in [before, after].into_iter().flatten() {
-            if !a.since.is_finite() || !a.until.is_finite() {
+            if !a.has_finite_edges() {
                 return Err(StageError::InvalidAttestation(source));
             }
         }
@@ -462,15 +487,21 @@ pub fn produce(input: &Input) -> Result<Snapshot, StageError> {
         if state != Coverage::Covered {
             gaps.push(Gap::Source(source, state));
         }
-        coverage_map.insert(source, state);
+        coverage_by_source.insert(source, state);
         if let Some(a) = before {
             versions.insert(source, a.version);
         }
     }
+    Ok(SourceWindows {
+        coverage: coverage_by_source,
+        versions,
+        gaps,
+    })
+}
 
-    let mut dropped = 0_u64;
+fn quota_window(events: &[QuotaEvent], at: f64) -> Result<Vec<QuotaEvent>, StageError> {
     let mut quota = Vec::new();
-    for event in &input.quota {
+    for event in events {
         if !event.at.is_finite() {
             return Err(StageError::InvalidEventTime(Source::Quota));
         }
@@ -479,8 +510,6 @@ pub fn produce(input: &Input) -> Result<Snapshot, StageError> {
                 at: zero(event.at),
                 ..event.clone()
             });
-        } else {
-            dropped += 1;
         }
     }
     quota.sort_by(|a, b| {
@@ -488,9 +517,12 @@ pub fn produce(input: &Input) -> Result<Snapshot, StageError> {
             .then(a.kind.cmp(&b.kind))
             .then(a.profile.cmp(&b.profile))
     });
+    Ok(quota)
+}
 
+fn rotation_window(events: &[RotationEvent], at: f64) -> Result<Vec<RotationEvent>, StageError> {
     let mut rotation = Vec::new();
-    for event in &input.rotation {
+    for event in events {
         if !event.at.is_finite() {
             return Err(StageError::InvalidEventTime(Source::Rotation));
         }
@@ -499,8 +531,6 @@ pub fn produce(input: &Input) -> Result<Snapshot, StageError> {
                 at: zero(event.at),
                 ..event.clone()
             });
-        } else {
-            dropped += 1;
         }
     }
     rotation.sort_by(|a, b| {
@@ -508,9 +538,12 @@ pub fn produce(input: &Input) -> Result<Snapshot, StageError> {
             .then(a.kind.cmp(&b.kind))
             .then(a.subject.cmp(&b.subject))
     });
+    Ok(rotation)
+}
 
+fn demand_window(rows: &[DemandRow], at: f64) -> Result<BTreeMap<String, DemandRow>, StageError> {
     let mut demand = BTreeMap::new();
-    for row in &input.demand {
+    for row in rows {
         let key = instance_key(&row.instance);
         if key.is_empty() {
             return Err(StageError::EmptyDemandInstance);
@@ -519,7 +552,6 @@ pub fn produce(input: &Input) -> Result<Snapshot, StageError> {
             return Err(StageError::InvalidDemand(key));
         }
         if !in_window(row.at, at, DEMAND_HORIZON_S) {
-            dropped += 1;
             continue;
         }
         let kept = DemandRow {
@@ -531,10 +563,18 @@ pub fn produce(input: &Input) -> Result<Snapshot, StageError> {
             return Err(StageError::DuplicateDemand(key));
         }
     }
+    Ok(demand)
+}
 
+fn pool_stages(
+    inputs: &[Pool],
+    quota: &[QuotaEvent],
+    at: f64,
+    gaps: &mut Vec<Gap>,
+) -> Result<Vec<PoolStage>, StageError> {
     let mut names = BTreeSet::new();
     let mut pools = Vec::new();
-    for pool in &input.pools {
+    for pool in inputs {
         if pool.name.is_empty() {
             return Err(StageError::EmptyPoolName);
         }
@@ -590,31 +630,37 @@ pub fn produce(input: &Input) -> Result<Snapshot, StageError> {
     if pools.is_empty() {
         gaps.push(Gap::NoPools);
     }
+    Ok(pools)
+}
 
-    let mut quota_counts = QuotaCounts::default();
-    for e in &quota {
+fn count_quota(quota: &[QuotaEvent]) -> QuotaCounts {
+    let mut counts = QuotaCounts::default();
+    for e in quota {
         match e.kind {
             QuotaKind::Choose => {
-                quota_counts.choices += 1;
+                counts.choices += 1;
                 if e.profile.is_none() {
-                    quota_counts.waits += 1;
+                    counts.waits += 1;
                 }
             }
-            QuotaKind::ChooseWait => quota_counts.waits += 1,
-            QuotaKind::RotationRequest => quota_counts.rotation_requests += 1,
-            QuotaKind::Opened => quota_counts.opened += 1,
-            QuotaKind::Closed => quota_counts.closed += 1,
+            QuotaKind::ChooseWait => counts.waits += 1,
+            QuotaKind::RotationRequest => counts.rotation_requests += 1,
+            QuotaKind::Opened => counts.opened += 1,
+            QuotaKind::Closed => counts.closed += 1,
         }
     }
+    counts
+}
 
-    let mut rotation_counts = RotationCounts::default();
-    for e in &rotation {
+fn count_rotations(rotation: &[RotationEvent], at: f64) -> RotationCounts {
+    let mut counts = RotationCounts::default();
+    for e in rotation {
         if e.kind == RotationKind::RotationHeld {
             // The summary keys an absent subject as "?"; the canonical text and
             // every receipt carry this key. `Snapshot::hold_identities` keeps
             // absent and named subjects apart.
             let subject = e.subject.clone().unwrap_or_else(|| "?".into());
-            let hold = rotation_counts.holds.entry(subject).or_insert(Hold {
+            let hold = counts.holds.entry(subject).or_insert(Hold {
                 n: 0,
                 first: e.at,
                 last: e.at,
@@ -627,28 +673,46 @@ pub fn produce(input: &Input) -> Result<Snapshot, StageError> {
             continue;
         }
         match e.kind {
-            RotationKind::Rotate => rotation_counts.done += 1,
+            RotationKind::Rotate => counts.done += 1,
             RotationKind::RotateRefused | RotationKind::RotateFailed => {
-                rotation_counts.refused_or_failed += 1
+                counts.refused_or_failed += 1
             }
-            RotationKind::RotationCommitted => rotation_counts.committed += 1,
-            RotationKind::SafetyNetCatch => rotation_counts.safety_net += 1,
+            RotationKind::RotationCommitted => counts.committed += 1,
+            RotationKind::SafetyNetCatch => counts.safety_net += 1,
             RotationKind::RotationHeld => {}
         }
     }
+    counts
+}
+
+/// Produce the stage for one pass from inputs read under one pass lock.
+pub fn produce(input: &Input) -> Result<Snapshot, StageError> {
+    let at = input.at;
+    let SourceWindows {
+        coverage,
+        versions,
+        mut gaps,
+    } = source_windows(input)?;
+    let quota = quota_window(&input.quota, at)?;
+    let rotation = rotation_window(&input.rotation, at)?;
+    let demand = demand_window(&input.demand, at)?;
+    let pools = pool_stages(&input.pools, &quota, at, &mut gaps)?;
+    let dropped = (input.quota.len() - quota.len())
+        + (input.rotation.len() - rotation.len())
+        + (input.demand.len() - demand.len());
 
     gaps.sort();
     Ok(Snapshot {
         at: zero(at),
-        coverage: coverage_map,
+        coverage,
         versions,
+        quota_counts: count_quota(&quota),
+        rotation_counts: count_rotations(&rotation, at),
         quota,
         rotation,
         demand,
         pools,
-        quota_counts,
-        rotation_counts,
-        dropped,
+        dropped: dropped as u64,
         gaps,
     })
 }

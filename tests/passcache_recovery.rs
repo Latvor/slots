@@ -287,12 +287,12 @@ fn late_first_lookup_preserves_a_valid_acquisition() {
 // Source coverage includes its final instant, unlike the exclusive host expiry.
 // Coverage already stale at acquisition can never serve a following clock, so
 // the revision must stay open for corrected evidence at the same version.
-fn check_stale_source_at_acquisition(source: Source) {
-    let acquired = Clock::new(AT_US - 2, AT_US).unwrap();
-    let late = clock(AT_US + 1);
+fn check_stale_source_at_acquisition(source: Source, at_us: u64) {
+    let acquired = Clock::new(at_us - 2, at_us).unwrap();
+    let late = clock(at_us + 1);
     let key = Binding::coverage_key(source);
     let records = |until_us, version| {
-        let mut r = pass_records(2, AT_US, AT_US + 100);
+        let mut r = pass_records(2, at_us, at_us + 100);
         r.clock = acquired;
         let marker = r.stage.before.iter_mut().find(|m| m.key == key).unwrap();
         let since = r.stage.at - source.horizon() - 5.0;
@@ -306,12 +306,12 @@ fn check_stale_source_at_acquisition(source: Source) {
         r.stage.after = r.stage.before.clone();
         Ok(r)
     };
-    let limit = AT_US - 60_000_000;
+    let limit = at_us - 60_000_000;
     for advance in [false, true] {
         let cache = PassCache::new(binding(), "inputs").unwrap();
         let old = advance.then(|| {
             cache
-                .get_or_load(1, clock(AT_US), |_| Ok(pass_records(1, AT_US, AT_US + 100)))
+                .get_or_load(1, clock(at_us), |_| Ok(pass_records(1, at_us, at_us + 100)))
                 .unwrap()
         });
         assert_eq!(
@@ -322,12 +322,12 @@ fn check_stale_source_at_acquisition(source: Source) {
         );
         if let Some(old) = old {
             assert_eq!(
-                old.plan(None, clock(AT_US)).unwrap_err(),
+                old.plan(None, clock(at_us)).unwrap_err(),
                 PublishError::PassReplaced
             );
             assert_eq!(
                 cache
-                    .get_or_load(1, clock(AT_US), |_| unreachable!())
+                    .get_or_load(1, clock(at_us), |_| unreachable!())
                     .unwrap_err(),
                 BindError::CallerMoved
             );
@@ -342,7 +342,7 @@ fn check_stale_source_at_acquisition(source: Source) {
         let plan = pass.plan(None, acquired).unwrap();
         assert_eq!(plan.receipt.sources[&source], 602);
         let hit = cache
-            .get_or_load(2, clock(AT_US), |_| unreachable!())
+            .get_or_load(2, clock(at_us), |_| unreachable!())
             .unwrap();
         assert!(Arc::ptr_eq(&pass, &hit));
         assert_eq!(
@@ -354,7 +354,7 @@ fn check_stale_source_at_acquisition(source: Source) {
             PublishError::CallerClock
         );
         let kept = cache
-            .get_or_load(2, clock(AT_US), |_| unreachable!())
+            .get_or_load(2, clock(at_us), |_| unreachable!())
             .unwrap();
         assert!(Arc::ptr_eq(&pass, &kept));
     }
@@ -378,15 +378,25 @@ fn check_stale_source_at_acquisition(source: Source) {
 
 #[test]
 fn stale_quota_at_acquisition_allows_corrected_retry() {
-    check_stale_source_at_acquisition(Source::Quota);
+    check_stale_source_at_acquisition(Source::Quota, AT_US);
 }
 
 #[test]
 fn stale_rotation_at_acquisition_allows_corrected_retry() {
-    check_stale_source_at_acquisition(Source::Rotation);
+    check_stale_source_at_acquisition(Source::Rotation, AT_US);
 }
 
 #[test]
 fn stale_demand_at_acquisition_allows_corrected_retry() {
-    check_stale_source_at_acquisition(Source::Demand);
+    check_stale_source_at_acquisition(Source::Demand, AT_US);
+}
+
+#[test]
+fn cache_and_stage_agree_when_the_freshness_deadline_crosses_a_power_of_two() {
+    // The two microsecond clocks are exactly 60 seconds apart. Subtracting
+    // their rounded seconds gives 60.00000000000091, which used to leave a
+    // stale stage in the cache at the very instant it should be usable.
+    check_stale_source_at_acquisition(Source::Quota, 8_192_000_002);
+    check_stale_source_at_acquisition(Source::Rotation, 8_192_000_002);
+    check_stale_source_at_acquisition(Source::Demand, 8_192_000_002);
 }

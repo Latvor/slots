@@ -73,7 +73,7 @@ impl CachedPass {
         ]
         .into_iter()
         .flatten()
-        .map(|a| a.until + stage::FRESHNESS_S)
+        .map(stage::Attestation::fresh_until)
         .fold(caller.sampled + native::CALLER_FRESHNESS_S, f64::min);
         let stage = stage::produce(&input)?;
         // Admit only weekly evidence that planning accepts, so the revision stays retryable.

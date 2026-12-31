@@ -598,6 +598,26 @@ fn demand_is_keyed_by_normalized_instance_and_refuses_duplicates() {
 }
 
 #[test]
+fn direct_coverage_requires_a_valid_clock_and_finite_edges() {
+    let source = Source::Quota;
+    let a = covered(source);
+    for bad in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+        assert_eq!(
+            coverage(source, Some(Attestation { since: bad, ..a }), AT),
+            Coverage::Incomplete
+        );
+        assert_eq!(
+            coverage(source, Some(Attestation { until: bad, ..a }), AT),
+            Coverage::Incomplete
+        );
+        assert_eq!(coverage(source, Some(a), bad), Coverage::Incomplete);
+    }
+    assert_eq!(coverage(source, Some(a), -1.0), Coverage::Incomplete);
+    assert_eq!(coverage(source, None, f64::NAN), Coverage::Absent);
+    assert_eq!(coverage(source, Some(a), AT), Coverage::Covered);
+}
+
+#[test]
 fn malformed_clock_times_and_attestations_refuse() {
     for at in [f64::NAN, f64::INFINITY, -1.0] {
         let mut input = complete_input();
