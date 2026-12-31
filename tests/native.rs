@@ -5097,3 +5097,72 @@ fn weekly_flag_can_cross_the_stage_byte_limit_without_changing_the_pool() {
         receipt
     );
 }
+
+// A pass scan can be wider than the owner's publication. The refresh verifier
+// must check the raw timestamps before treating pressure as attested.
+#[test]
+fn complete_pass_counts_supplied_requests_through_the_pass_clock() {
+    let until = AT - 2.0;
+    for (time, retained) in [(until, 1), (until + 1.0, 1), (AT, 1), (AT + 1.0, 0)] {
+        let mut a = acquisition();
+        a.rows.retain(|row| row.namespace != QUOTA);
+        a.rows
+            .push(quota_row(time, 1, "rotation-request", Some("p1")));
+        let attested = u64::from(time <= until);
+        a.before[0] = coverage(Source::Quota, AT, attested, 101);
+        a.after.clone_from(&a.before);
+        let snapshot = produce(&binding(), &a).unwrap();
+        snapshot.require_complete().unwrap();
+        assert_eq!(snapshot.pools[0].rotation_requests, retained);
+        assert_eq!(snapshot.quota_counts.rotation_requests, retained);
+    }
+}
+
+#[test]
+fn equal_time_journal_order_is_absent_from_the_stage() {
+    let history = |events: [&str; 3]| {
+        let mut a = acquisition();
+        a.rows.retain(|row| row.namespace != QUOTA);
+        a.before[0] = coverage(Source::Quota, AT, 3, 101);
+        a.after.clone_from(&a.before);
+        for (i, event) in events.into_iter().enumerate() {
+            a.rows
+                .push(quota_row(AT - 60.0, i as u64, event, Some("p1")));
+        }
+        a
+    };
+    let early = history(["rotation-request", "closed", "opened"]);
+    let late = history(["closed", "opened", "rotation-request"]);
+    assert_ne!(
+        early.rows.last().unwrap().key,
+        late.rows.last().unwrap().key
+    );
+    let first = produce(&binding(), &early).unwrap();
+    let second = produce(&binding(), &late).unwrap();
+    assert_eq!(first.canonical(), second.canonical());
+    assert_eq!(first.pools[0].rotation_requests, 1);
+}
+
+#[test]
+fn refreshed_hold_summary_uses_the_first_surviving_event() {
+    let edge = AT - stage::ROTATION_HORIZON_S;
+    let summary = |clock: f64, middle: f64| {
+        let mut a = acquisition_at(clock);
+        a.rows.retain(|row| row.namespace != ROTATION);
+        for (i, time) in [edge, middle, AT - 10.0].into_iter().enumerate() {
+            a.rows
+                .push(rotation_row(time, i as u64, "rotation-held", Some("p1")));
+        }
+        let snapshot = produce(&binding(), &a).unwrap();
+        snapshot.require_complete().unwrap();
+        snapshot.hold_identities().named.remove("p1").unwrap()
+    };
+    let earlier = edge + 1.0;
+    let later = edge + 90.0;
+    assert_eq!(summary(AT, earlier), summary(AT, later));
+    assert_eq!(summary(AT, earlier).n, 3);
+    for middle in [earlier, later] {
+        let remaining = summary(AT + 1.0, middle);
+        assert_eq!((remaining.n, remaining.first), (2, middle));
+    }
+}
