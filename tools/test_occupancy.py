@@ -3,19 +3,22 @@
 Run the additional caller cases with
 python -B -m tools.test_occupancy --legacy DIR --marked DIR
 where each directory holds the corresponding unmodified caller files.
+Add --timer DIR --fleet FILE to include the independent forwarder release.
 """
 
 import argparse
 import ast
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tools import occupancy
+from tools import occupancy, prepare_callers
 from tools.prepare_callers import prepare
 
 
@@ -100,6 +103,41 @@ class Accounting(unittest.TestCase):
         self.assertEqual(result["rows"][0]["identity"],
                          occupancy.pass_evidence([row], "fleet")["rows"][0]["identity"])
 
+    def test_timer_requires_a_verified_inventory_tool(self):
+        with self.assertRaisesRegex(ValueError, "requires"):
+            prepare("timer", Path("."))
+        with self.assertRaisesRegex(ValueError, "only valid"):
+            prepare("legacy", Path("."), fleet=Path("unused"))
+        with patch.object(Path, "read_bytes", return_value=b"different"):
+            with self.assertRaisesRegex(ValueError, "unexpected Fleet"):
+                prepare("timer", Path("."), fleet=Path("unverified"))
+
+    def test_pair_uses_a_single_apply_and_preserves_input_bytes(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            original = b"a = 0\r\n"
+            (root / "quota.py").write_bytes(original)
+            (root / "slots.py").write_bytes(original)
+            (root / "occupancy.py").write_bytes(b"")
+            (root / "legacy_occupancy.patch").write_bytes(
+                b"--- a/quota.py\n+++ b/quota.py\n@@ -1 +1 @@\n-a = 0\n+a = 1\n"
+                b"--- a/slots.py\n+++ b/slots.py\n@@ -1 +1 @@\n-a = 0\n+a = 2\n")
+            digest = sha256(original).hexdigest()
+            pair = {"quota.py": digest, "slots.py": digest}
+            with (patch.object(prepare_callers, "HERE", root),
+                  patch.dict(prepare_callers.SOURCES, legacy=pair),
+                  patch.object(prepare_callers.subprocess, "run",
+                               wraps=prepare_callers.subprocess.run) as invoke):
+                changed = prepare("legacy", root)
+                invoke.assert_called_once()
+                (root / "quota.py").write_bytes(b"drift")
+                with self.assertRaises(ValueError):
+                    prepare("legacy", root)
+                invoke.assert_called_once()
+            self.assertEqual((root / "slots.py").read_bytes(), original)
+            self.assertEqual(changed["quota.py"], b"a = 1\r\n")
+            self.assertEqual(changed["slots.py"], b"a = 2\r\n")
+
     def test_reject_drift_before_applying_any_hunk(self):
         with patch.object(Path, "read_bytes", return_value=b"another edition"):
             with self.assertRaisesRegex(ValueError, "unexpected"):
@@ -120,9 +158,14 @@ def functions(source, names, **scope):
     return SimpleNamespace(**namespace)
 
 
-def caller_suite(legacy, marked):
+def caller_suite(legacy, marked, *, timer=None, fleet=None):
     pair = prepare("legacy", legacy)
     providers = [pair, prepare("marked", marked)]
+    if timer is not None:
+        prepared = prepare("timer", timer, fleet=fleet)
+        if prepared["slots.py"] != pair["slots.py"] or prepared["fleet.exe"] != fleet.read_bytes():
+            raise AssertionError("inconsistent timer dependencies")
+        providers.append(prepared)
     quotas = [
         functions(files["quota.py"],
                   {"admission_charge", "is_codex", "pending", "occupancy",
@@ -240,6 +283,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy", type=Path, required=True)
     parser.add_argument("--marked", type=Path, required=True)
+    parser.add_argument("--timer", type=Path)
+    parser.add_argument("--fleet", type=Path)
     args = parser.parse_args()
-    results = unittest.TextTestRunner(verbosity=2).run(caller_suite(args.legacy, args.marked))
+    if bool(args.timer) != bool(args.fleet):
+        parser.error("--timer and --fleet must be provided together")
+    suite = caller_suite(args.legacy, args.marked, timer=args.timer, fleet=args.fleet)
+    results = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(not results.wasSuccessful())
